@@ -1,7 +1,11 @@
 // PocketAgent v2 — Liquid Glass design tokens.
 // Deep backdrop + translucent glass surfaces + single vivid accent.
 
+import { Platform, StatusBar } from 'react-native';
 import { useSettings } from '../store/settings';
+
+/** Safe top padding below the status bar / notch — shared by all screen headers. */
+export const PAD_TOP = Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) + 14 : 54;
 
 export interface Palette {
   name: 'dark' | 'light';

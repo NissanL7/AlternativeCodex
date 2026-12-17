@@ -5,7 +5,7 @@ import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 
 import { Workspace } from '../../engine/workspace';
 import { redoLastChange, undoLastChange } from '../../store/runner';
 import { useWorkspace } from '../../store/workspaceStore';
-import { mono, R, usePalette } from '../theme';
+import { mono, PAD_TOP, R, usePalette } from '../theme';
 import { Glass, Icon, IconButton } from '../glass';
 import DiffView from '../components/DiffView';
 
@@ -252,13 +252,13 @@ function Tab({ label, on, onPress }: { label: string; on: boolean; onPress(): vo
 
 const styles = StyleSheet.create({
   headerGlass: { borderRadius: 0, marginBottom: 2 },
-  header: { paddingHorizontal: 16, paddingTop: 56, paddingBottom: 12 },
+  header: { paddingHorizontal: 16, paddingTop: PAD_TOP, paddingBottom: 12 },
   headerTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   projectBtn: { flexDirection: 'row', alignItems: 'center', gap: 7 },
   row: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 13, paddingVertical: 11.5 },
   pinIcon: { width: 27, height: 27, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
   empty: { alignItems: 'center', marginTop: 70 },
-  viewerHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 13, paddingTop: 56, paddingBottom: 11 },
+  viewerHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 13, paddingTop: PAD_TOP, paddingBottom: 11 },
   backBtn: { flexDirection: 'row', alignItems: 'center', width: 78, gap: 1 },
   tabs: { flexDirection: 'row' },
   tab: { flex: 1, alignItems: 'center', paddingVertical: 13, borderBottomWidth: 2 },

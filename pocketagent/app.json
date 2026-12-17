@@ -2,19 +2,24 @@
   "expo": {
     "name": "PocketAgent",
     "slug": "pocketagent",
-    "version": "1.0.0",
+    "version": "2.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#070b14"
+    },
     "ios": {
       "supportsTablet": true
     },
     "android": {
+      "package": "com.pocketagent.app",
+      "versionCode": 1,
       "adaptiveIcon": {
-        "backgroundColor": "#0d1117",
-        "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
+        "backgroundColor": "#070b14",
+        "foregroundImage": "./assets/android-icon-foreground.png"
       },
       "predictiveBackGestureEnabled": false
     },

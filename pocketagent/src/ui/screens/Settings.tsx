@@ -7,7 +7,7 @@ import { shortModel } from '../../engine/types';
 import { mcpInitialize, mcpListTools, mcpInvalidate, type McpServerConfig } from '../../engine/mcp';
 import { clearSessionApprovals, validateKey } from '../../store/runner';
 import { useSettings } from '../../store/settings';
-import { mono, R, usePalette } from '../theme';
+import { mono, PAD_TOP, R, usePalette } from '../theme';
 import { Glass, Icon, IconButton, SectionLabel } from '../glass';
 
 const MODES = ['build', 'plan', 'auto', 'readonly'] as const;
@@ -351,7 +351,7 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
         </Glass>
 
         <Text style={{ color: p.faint, fontSize: 11, textAlign: 'center', marginTop: 6, lineHeight: 16 }}>
-          PocketAgent · standalone agent · runs on OpenRouter
+          PocketAgent v2.0.0 · standalone agent · runs on OpenRouter
         </Text>
       </ScrollView>
     </View>
@@ -366,7 +366,7 @@ const MODE_DESC: Record<'build' | 'plan' | 'auto' | 'readonly', { label: string;
 };
 
 const styles = StyleSheet.create({
-  header: { paddingHorizontal: 18, paddingTop: 58, paddingBottom: 12 },
+  header: { paddingHorizontal: 18, paddingTop: PAD_TOP, paddingBottom: 12 },
   kicker: { fontSize: 10, fontWeight: '800', letterSpacing: 1.6 },
   title: { fontSize: 26, fontWeight: '800', marginTop: 3 },
   group: { paddingHorizontal: 14, paddingVertical: 6 },

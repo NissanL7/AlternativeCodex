@@ -6,7 +6,7 @@ import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-
 import { allSkills, BUILTIN_SKILLS } from '../../engine/skills';
 import { Workspace } from '../../engine/workspace';
 import { useWorkspace } from '../../store/workspaceStore';
-import { mono, R, usePalette } from '../theme';
+import { mono, PAD_TOP, R, usePalette } from '../theme';
 import { Glass, Icon, IconButton } from '../glass';
 import Markdown from '../components/Markdown';
 
@@ -220,7 +220,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 18,
-    paddingTop: 58,
+    paddingTop: PAD_TOP,
     paddingBottom: 10,
   },
   kicker: { fontSize: 10, fontWeight: '800', letterSpacing: 1.6 },

@@ -6,7 +6,7 @@ import { shortModel } from '../../engine/types';
 import { createSession } from '../../store/runner';
 import { useSessions, type Session } from '../../store/sessions';
 import { useSettings } from '../../store/settings';
-import { mono, R, usePalette } from '../theme';
+import { mono, PAD_TOP, R, usePalette } from '../theme';
 import { Glass, Icon, IconButton } from '../glass';
 
 function timeAgo(ts: number): string {
@@ -24,6 +24,8 @@ export default function SessionsScreen({ onOpen }: { onOpen(id: string): void })
   const remove = useSessions((s) => s.remove);
   const fork = useSessions((s) => s.fork);
   const apiKey = useSettings((s) => s.apiKey);
+  const onboarded = useSettings((s) => s.onboarded);
+  const dismissOnboarding = () => useSettings.getState().set({ onboarded: true });
   const [menuFor, setMenuFor] = useState<string | null>(null);
 
   const list = order.map((id) => sessions[id]).filter(Boolean) as Session[];
@@ -31,6 +33,8 @@ export default function SessionsScreen({ onOpen }: { onOpen(id: string): void })
   useEffect(() => {
     if (list.length === 0) createSession();
   }, []);
+
+  const showOnboarding = !onboarded && !apiKey;
 
   return (
     <View style={{ flex: 1 }}>
@@ -42,6 +46,32 @@ export default function SessionsScreen({ onOpen }: { onOpen(id: string): void })
         </View>
         <IconButton name="add" tone="accent" size={38} iconSize={20} onPress={() => onOpen(createSession())} />
       </View>
+
+      {showOnboarding && (
+        <Glass radius={R.lg} glow style={{ marginHorizontal: 14, marginBottom: 6 }} contentStyle={styles.onboard}>
+          <View style={[styles.onboardBadge, { backgroundColor: p.accentSoft }]}>
+            <Icon name="sparkles" size={17} color={p.accent} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={{ color: p.text, fontSize: 14.5, fontWeight: '800' }}>Get started in30 seconds</Text>
+            {[
+              { step: '1', text: 'Open Settings and paste your OpenRouter API key' },
+              { step: '2', text: 'Pick a model — tool-capable ones are first' },
+              { step: '3', text: 'Tap + and ask the agent to build something' },
+            ].map((row) => (
+              <View key={row.step} style={styles.onboardRow}>
+                <View style={[styles.onboardStep, { borderColor: p.accent }]}>
+                  <Text style={{ color: p.accent, fontSize: 10.5, fontWeight: '800' }}>{row.step}</Text>
+                </View>
+                <Text style={{ color: p.sub, fontSize: 12.5, flex: 1, lineHeight: 17 }}>{row.text}</Text>
+              </View>
+            ))}
+            <Pressable onPress={dismissOnboarding} style={[styles.onboardBtn, { backgroundColor: p.accent }]}>
+              <Text style={{ color: '#fff', fontWeight: '700', fontSize: 13.5 }}>Got it</Text>
+            </Pressable>
+          </View>
+        </Glass>
+      )}
 
       {!apiKey && (
         <Glass radius={R.md} style={{ marginHorizontal: 14, marginBottom: 4 }} contentStyle={styles.notice}>
@@ -177,12 +207,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 18,
-    paddingTop: 58,
+    paddingTop: PAD_TOP,
     paddingBottom: 10,
   },
   kicker: { fontSize: 10, fontWeight: '800', letterSpacing: 1.6 },
   title: { fontSize: 26, fontWeight: '800', marginTop: 3 },
   notice: { flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 12, paddingVertical: 10, marginBottom: 6 },
+  onboard: { flexDirection: 'row', gap: 12, paddingHorizontal: 15, paddingVertical: 15 },
+  onboardBadge: { width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center' },
+  onboardRow: { flexDirection: 'row', alignItems: 'center', gap: 9, marginTop: 9 },
+  onboardStep: { width: 21, height: 21, borderRadius: 11, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  onboardBtn: { borderRadius: 12, paddingVertical: 11, alignItems: 'center', marginTop: 13 },
   card: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 15, paddingVertical: 14 },
   metaRow: { flexDirection: 'row', gap: 5, marginTop: 5, alignItems: 'center' },
   mono: { fontFamily: mono, fontSize: 11.5 },

@@ -18,7 +18,7 @@ import { abortRun, cycleMode, redoLastChange, runTurn, sendMessage, setSessionMo
 import { useSessions, type Item } from '../../store/sessions';
 import { useSettings } from '../../store/settings';
 import { useWorkspace } from '../../store/workspaceStore';
-import { mono, R, usePalette } from '../theme';
+import { mono, PAD_TOP, R, usePalette } from '../theme';
 import { Glass, GradientButton, Icon, Pill, type IconName } from '../glass';
 import { useRunState } from '../useRunState';
 import ApprovalSheet from '../components/ApprovalSheet';
@@ -370,7 +370,7 @@ function LinearGradientBubble({ children }: { children: React.ReactNode }) {
 }
 
 const styles = StyleSheet.create({
-  headerWrap: { paddingHorizontal: 12, paddingTop: Platform.OS === 'android' ? 10 : 52 },
+  headerWrap: { paddingHorizontal: 12, paddingTop: PAD_TOP },
   header: { paddingHorizontal: 12, paddingVertical: 10, gap: 9 },
   headerTop: { flexDirection: 'row', alignItems: 'center' },
   backBtn: { flexDirection: 'row', alignItems: 'center', width: 96, gap: 1 },
