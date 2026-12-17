@@ -1,0 +1,500 @@
+// Runner — wires the pure engine loop into the stores and the UI.
+// Owns: running state, pending approvals, streaming item lifecycle,
+// compaction, cost accounting, subagents, abort.
+
+import { runLoop, type LoopHooks } from '../engine/agent';
+import { compactMessages } from '../engine/compact';
+import { getKeyInfo, costOf, listModels, modelSupportsTools } from '../engine/orouter';
+import type { ORModel } from '../engine/types';
+import { effectiveEffect, toolsForMode } from '../engine/permissions';
+import { allSkills } from '../engine/skills';
+import { buildSystemPrompt } from '../engine/prompt';
+import { TOOLS, executeTool, type ToolCtx } from '../engine/tools';
+import { Workspace, type WSData } from '../engine/workspace';
+import type { ApprovalChoice, Decision, Mode, ToolCall } from '../engine/types';
+import { buildTranscript, uid, useSessions, type Item, type Session } from './sessions';
+import { useSettings } from './settings';
+import { useWorkspace, type Project } from './workspaceStore';
+
+// ---------- transient run state (not persisted) ----------
+
+interface PendingApproval {
+  id: string;
+  tool: string;
+  args: string;
+  description: string;
+  resolve(choice: ApprovalChoice): void;
+}
+
+interface RunState {
+  running: boolean;
+  sessionId: string | null;
+  abortFlag: boolean;
+  pending: PendingApproval | null;
+  models: ORModel[] | null;
+  modelsError: string | null;
+  modelsAt: number;
+}
+
+let runState: RunState = {
+  running: false,
+  sessionId: null,
+  abortFlag: false,
+  pending: null,
+  models: null,
+  modelsError: null,
+  modelsAt: 0,
+};
+
+const listeners = new Set<() => void>();
+
+function emit() {
+  for (const l of listeners) l();
+}
+
+export function subscribeRun(fn: () => void): () => void {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+export function getRun(): RunState {
+  return runState;
+}
+
+function setRun(p: Partial<RunState>) {
+  runState = { ...runState, ...p };
+  emit();
+}
+
+// ---------- model catalog ----------
+
+export async function loadModels(force = false): Promise<void> {
+  const { models, modelsAt } = runState;
+  if (!force && models && Date.now() - modelsAt < 10 * 60 * 1000) return;
+  setRun({ modelsError: null });
+  try {
+    const { baseUrl } = useSettings.getState();
+    const data = await listModels(baseUrl);
+    data.sort((a, b) => (a.name ?? a.id).localeCompare(b.name ?? b.id));
+    setRun({ models: data, modelsAt: Date.now() });
+  } catch (e: any) {
+    setRun({ modelsError: e?.message ?? String(e) });
+  }
+}
+
+export function findModel(id: string): ORModel | undefined {
+  return runState.models?.find((m) => m.id === id);
+}
+
+// ---------- approval resolution from the UI ----------
+
+export function resolveApproval(choice: ApprovalChoice) {
+  const p = runState.pending;
+  if (!p) return;
+  setRun({ pending: null });
+  p.resolve(choice);
+}
+
+export function cancelApproval() {
+  resolveApproval('deny');
+}
+
+// ---------- abort ----------
+
+let abortHandle: { abort(): void } | null = null;
+
+export function abortRun() {
+  setRun({ abortFlag: true });
+  abortHandle?.abort();
+}
+
+// ---------- helpers ----------
+
+function projectFor(session: Session): Project {
+  const ws = useWorkspace.getState();
+  return ws.projects[session.projectId] ?? ws.projects[ws.activeId];
+}
+
+function sessionPatch(id: string, p: Partial<Session>) {
+  useSessions.getState().patch(id, p);
+}
+
+function addItem(sessionId: string, item: Item) {
+  useSessions.getState().addItem(sessionId, item);
+}
+
+function updateItem(sessionId: string, itemId: string, p: Partial<Item>) {
+  useSessions.getState().updateItem(sessionId, itemId, p);
+}
+
+function makeWsCtx(projectId: string): { getWS(): WSData; setWS(d: WSData): void } {
+  return {
+    getWS: () => useWorkspace.getState().projects[projectId].ws,
+    setWS: (d) => useWorkspace.getState().updateWS(projectId, d),
+  };
+}
+
+// ---------- main entry ----------
+
+export async function sendMessage(sessionId: string, text: string): Promise<void> {
+  const sessions = useSessions.getState();
+  const session = sessions.sessions[sessionId];
+  if (!session || runState.running) return;
+
+  const settings = useSettings.getState();
+  if (!settings.apiKey.trim()) {
+    addItem(sessionId, {
+      kind: 'error',
+      id: uid(),
+      text: 'No OpenRouter API key set. Open Settings (⚙️) and paste your key from openrouter.ai/keys.',
+      at: Date.now(),
+    });
+    return;
+  }
+
+  const trimmed = text.trim();
+  if (!trimmed) return;
+
+  addItem(sessionId, { kind: 'user', id: uid(), text: trimmed, at: Date.now() });
+  if (session.items.filter((i) => i.kind === 'user').length <= 1) {
+    sessionPatch(sessionId, { title: trimmed.replace(/\s+/g, ' ').slice(0, 42) + (trimmed.length > 42 ? '…' : '') });
+  }
+
+  await runTurn(sessionId);
+}
+
+/** Run one agent turn (no new user message). */
+export async function runTurn(sessionId: string): Promise<void> {
+  const s = useSessions.getState();
+  const session = s.sessions[sessionId];
+  if (!session || runState.running) return;
+
+  const settings = useSettings.getState();
+  if (!settings.apiKey.trim()) return;
+
+  setRun({ running: true, sessionId, abortFlag: false, pending: null });
+
+  const project = projectFor(session);
+  if (!project) {
+    setRun({ running: false, sessionId: null });
+    return;
+  }
+
+  const skillList = allSkills(project.ws.files);
+  const tools = toolsForMode(TOOLS, session.mode);
+  let messages = buildTranscript(session.items);
+
+  // --- context compaction ---
+  if (settings.autoCompact && messages.length > 12) {
+    const res = await compactMessages({
+      apiKey: settings.apiKey,
+      baseUrl: settings.baseUrl,
+      model: session.model,
+      messages,
+      thresholdTokens: settings.compactThreshold,
+      title: settings.attributionTitle,
+      referer: typeof location !== 'undefined' ? location.origin : undefined,
+    });
+    if (res.compacted) {
+      messages = res.messages;
+      sessionPatch(sessionId, { compactions: session.compactions + 1 });
+      addItem(sessionId, {
+        kind: 'note',
+        id: uid(),
+        text: `Context compacted (old turns summarized to fit ${settings.compactThreshold.toLocaleString()} token budget).`,
+        at: Date.now(),
+      });
+    }
+  }
+
+  const systemPrompt = buildSystemPrompt({
+    mode: session.mode,
+    projectName: project.name,
+    agentsMd: project.ws.files['AGENTS.md'],
+    skills: skillList,
+    modelId: session.model,
+    hasShell: false,
+  });
+
+  const finalMessages: import('../engine/types').Msg[] = [{ role: 'system', content: systemPrompt }, ...messages];
+
+  // Live assistant item for the current step
+  let liveId: string | null = null;
+  const ensureLive = () => {
+    if (!liveId) {
+      const id = uid('a');
+      liveId = id;
+      addItem(sessionId, {
+        kind: 'assistant',
+        id,
+        text: '',
+        at: Date.now(),
+        model: session.model,
+        streaming: true,
+      });
+    }
+    return liveId;
+  };
+  const finalizeLive = (toolCalls?: ToolCall[], usage?: { p: number; c: number }, cost?: number) => {
+    if (!liveId) return;
+    const id = liveId;
+    liveId = null;
+    updateItem(sessionId, id, {
+      ...(toolCalls && toolCalls.length ? { toolCalls } : {}),
+      ...(usage ? { usage } : {}),
+      ...(cost ? { cost } : {}),
+      streaming: false,
+    } as Partial<Item>);
+  };
+
+  const wsCtx = makeWsCtx(project.id);
+
+  const toolCtx: ToolCtx = {
+    ...wsCtx,
+    webSearchEnabled: () => settings.nativeWebSearch,
+    runSubagent: async (prompt, description) => runSubagent(session, prompt, description),
+  };
+
+  const decide = async (tool: string, args: unknown): Promise<Decision> => {
+    const effect = effectiveEffect(
+      { mode: session.mode, sessionOverrides: session.overrides, settingsDefaults: settings.permissionDefaults },
+      tool,
+    );
+    if (effect === 'allow') return 'allow';
+    if (effect === 'deny') return 'deny';
+
+    // ask → approval sheet
+    const choice = await new Promise<ApprovalChoice>((resolve) => {
+      setRun({
+        pending: {
+          id: uid('ap'),
+          tool,
+          args: JSON.stringify(args ?? {}, null, 1).slice(0, 3000),
+          description: approvalDescription(tool, args),
+          resolve,
+        },
+      });
+    });
+
+    if (choice === 'allow_always') useSessions.getState().setOverride(sessionId, tool, 'allow');
+    if (choice === 'deny_always') useSessions.getState().setOverride(sessionId, tool, 'deny');
+    return choice === 'allow' || choice === 'allow_always' ? 'allow' : 'deny';
+  };
+
+  const hooks: LoopHooks = {
+    onTextDelta: (chunk) => {
+      const id = ensureLive();
+      useSessions.getState().appendAssistantText(sessionId, id, chunk);
+    },
+    onStepStart: () => {
+      liveId = null;
+      ensureLive();
+    },
+    onStepDone: (_step, _content, toolCalls, usage) => {
+      const p = usage?.prompt_tokens ?? 0;
+      const c = usage?.completion_tokens ?? 0;
+      const cost = costOf(findModel(session.model), usage);
+      finalizeLive(toolCalls, usage ? { p, c } : undefined, cost || undefined);
+      if (p || c) {
+        const cur = useSessions.getState().sessions[sessionId];
+        if (cur) sessionPatch(sessionId, { usageP: cur.usageP + p, usageC: cur.usageC + c, cost: cur.cost + cost });
+      }
+    },
+    requestApproval: (description, tool, args) => {
+      // re-enter decide path (decide already handles ask) — kept for interface completeness
+      return new Promise((resolve) => {
+        setRun({
+          pending: {
+            id: uid('ap'),
+            tool,
+            args: JSON.stringify(args ?? {}, null, 1).slice(0, 3000),
+            description,
+            resolve,
+          },
+        });
+      });
+    },
+    onToolStart: (_step, call) => {
+      addItem(sessionId, {
+        kind: 'tool',
+        id: uid('t'),
+        callId: call.id,
+        name: call.function.name,
+        args: call.function.arguments,
+        status: 'running',
+        at: Date.now(),
+      });
+    },
+    onToolEnd: (_step, call, result, status, ms) => {
+      const items = useSessions.getState().sessions[sessionId]?.items ?? [];
+      const target = [...items].reverse().find((i) => i.kind === 'tool' && i.callId === call.id && i.status === 'running');
+      if (target) updateItem(sessionId, target.id, { result, status, ms });
+    },
+    shouldAbort: () => runState.abortFlag,
+  };
+
+  try {
+    const result = await runLoop({
+      apiKey: settings.apiKey,
+      baseUrl: settings.baseUrl,
+      model: session.model,
+      messages: finalMessages,
+      tools,
+      hooks,
+      decide,
+      execute: (tool, args) => executeTool(tool, args, toolCtx),
+      title: settings.attributionTitle,
+      referer: typeof location !== 'undefined' ? location.origin : undefined,
+      maxSteps: 24,
+    });
+
+    abortHandle = result.activeStream ?? null;
+    finalizeLive();
+
+    if (result.stop === 'error') {
+      addItem(sessionId, { kind: 'error', id: uid(), text: result.error ?? 'Unknown model error', at: Date.now() });
+    } else if (result.stop === 'max_steps') {
+      addItem(sessionId, {
+        kind: 'note',
+        id: uid(),
+        text: 'Stopped at the 24-step safety limit. Continue by sending another message.',
+        at: Date.now(),
+      });
+    } else if (result.stop === 'aborted') {
+      addItem(sessionId, { kind: 'note', id: uid(), text: '⏹ Run aborted.', at: Date.now() });
+    }
+  } catch (e: any) {
+    finalizeLive();
+    addItem(sessionId, { kind: 'error', id: uid(), text: e?.message ?? String(e), at: Date.now() });
+  } finally {
+    if (runState.pending) setRun({ pending: null });
+    abortHandle = null;
+    setRun({ running: false, sessionId: null, abortFlag: false });
+  }
+}
+
+function approvalDescription(tool: string, args: any): string {
+  switch (tool) {
+    case 'write_file':
+      return `Write file ${args?.path ?? ''} (${String(args?.content ?? '').length} chars)`;
+    case 'edit_file':
+      return `Edit ${args?.path ?? ''}`;
+    case 'delete_file':
+      return `Delete ${args?.path ?? ''}`;
+    case 'run_js':
+      return 'Run JavaScript in the app runtime';
+    case 'task':
+      return `Launch subagent: ${args?.description ?? ''}`;
+    case 'web_search':
+      return `Web search: ${args?.query ?? ''}`;
+    default:
+      return `${tool} ${JSON.stringify(args ?? {}).slice(0, 120)}`;
+  }
+}
+
+// ---------- subagent (read-only child loop) ----------
+
+async function runSubagent(parent: Session, prompt: string, description: string): Promise<string> {
+  const settings = useSettings.getState();
+  const project = projectFor(parent);
+  if (!project) return JSON.stringify({ ok: false, error: 'no project' });
+
+  const readOnly = toolsForMode(TOOLS, 'readonly');
+  const system =
+    'You are a read-only subagent of PocketAgent working in a virtual mobile workspace. ' +
+    `Task: ${description}. Explore with list_files/read_file/grep/glob/web_fetch, then return ONLY your final answer as text (max ~1200 words). Do not modify anything.`;
+
+  let finalText = '';
+  let steps = 0;
+  const result = await runLoop({
+    apiKey: settings.apiKey,
+    baseUrl: settings.baseUrl,
+    model: parent.model,
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: prompt },
+    ],
+    tools: readOnly,
+    maxSteps: 12,
+    title: settings.attributionTitle,
+    hooks: {
+      onTextDelta: (t) => {
+        finalText += t;
+      },
+      onStepStart: () => {},
+      onStepDone: () => {
+        steps++;
+      },
+      requestApproval: async () => 'allow',
+      onToolStart: () => {},
+      onToolEnd: () => {},
+      shouldAbort: () => runState.abortFlag,
+    },
+    decide: async () => 'allow',
+    execute: (tool, args) => executeTool(tool, args, { ...makeWsCtx(project.id), webSearchEnabled: () => false, runSubagent: async () => 'nested tasks are not allowed' } as ToolCtx),
+  });
+
+  if (result.stop === 'error') return JSON.stringify({ ok: false, error: result.error });
+  return finalText.trim() || JSON.stringify({ ok: true, note: 'subagent produced no text', steps });
+}
+
+// ---------- session actions ----------
+
+export function createSession(): string {
+  const ws = useWorkspace.getState();
+  const settings = useSettings.getState();
+  return useSessions.getState().create(ws.activeId, settings.defaultModel, settings.defaultMode);
+}
+
+export function setSessionMode(sessionId: string, mode: Mode) {
+  sessionPatch(sessionId, { mode });
+}
+
+export function cycleMode(sessionId: string): Mode {
+  const order: Mode[] = ['build', 'plan', 'auto', 'readonly'];
+  const cur = useSessions.getState().sessions[sessionId]?.mode ?? 'build';
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  sessionPatch(sessionId, { mode: next });
+  return next;
+}
+
+export async function validateKey(): Promise<{ ok: boolean; message: string }> {
+  const s = useSettings.getState();
+  const res = await getKeyInfo(s.baseUrl, s.apiKey.trim());
+  if (res.ok) {
+    const bits = [`Key valid${res.label ? ` (${res.label})` : ''}`];
+    if (typeof res.usage === 'number') {
+      bits.push(res.limit ? `$${res.usage.toFixed(2)} / $${res.limit.toFixed(2)} used` : `$${res.usage.toFixed(2)} used`);
+    }
+    s.set({ keyValidated: true, keyLabel: res.label, keyUsage: res.usage, keyLimit: res.limit ?? null });
+    return { ok: true, message: bits.join(' · ') };
+  }
+  s.set({ keyValidated: false });
+  return { ok: false, message: res.error ?? 'Validation failed' };
+}
+
+export function undoLastChange(projectId?: string): string | null {
+  const ws = useWorkspace.getState();
+  const id = projectId ?? ws.activeId;
+  const project = ws.projects[id];
+  if (!project) return null;
+  const w = new Workspace(project.ws);
+  const snap = w.undo();
+  if (!snap) return null;
+  ws.updateWS(id, w.toJSON());
+  return snap.label;
+}
+
+export function redoLastChange(projectId?: string): string | null {
+  const ws = useWorkspace.getState();
+  const id = projectId ?? ws.activeId;
+  const project = ws.projects[id];
+  if (!project) return null;
+  const w = new Workspace(project.ws);
+  const snap = w.redo();
+  if (!snap) return null;
+  ws.updateWS(id, w.toJSON());
+  return snap.label;
+}
+
+export { modelSupportsTools };
