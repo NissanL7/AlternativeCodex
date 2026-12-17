@@ -5,6 +5,7 @@
 import { runLoop, type LoopHooks } from '../engine/agent';
 import { compactMessages } from '../engine/compact';
 import { getKeyInfo, costOf, listModels, modelSupportsTools } from '../engine/orouter';
+import { collectMcpTools, executeMcpTool, isMcpTool } from '../engine/mcp';
 import type { ORModel } from '../engine/types';
 import { effectiveEffect, toolsForMode } from '../engine/permissions';
 import { allSkills } from '../engine/skills';
@@ -103,6 +104,17 @@ export function cancelApproval() {
 
 let abortHandle: { abort(): void } | null = null;
 
+/** Reset every session's per-tool always-allow/deny overrides. */
+export function clearSessionApprovals(): void {
+  const s = useSessions.getState();
+  for (const id of Object.keys(s.sessions)) {
+    const sess = s.sessions[id];
+    if (sess?.overrides && Object.keys(sess.overrides).length > 0) {
+      s.patch(id, { overrides: {} });
+    }
+  }
+}
+
 export function abortRun() {
   setRun({ abortFlag: true });
   abortHandle?.abort();
@@ -146,7 +158,7 @@ export async function sendMessage(sessionId: string, text: string): Promise<void
     addItem(sessionId, {
       kind: 'error',
       id: uid(),
-      text: 'No OpenRouter API key set. Open Settings (⚙️) and paste your key from openrouter.ai/keys.',
+      text: 'No OpenRouter API key set. Open Settings and paste your key from openrouter.ai/keys.',
       at: Date.now(),
     });
     return;
@@ -181,7 +193,9 @@ export async function runTurn(sessionId: string): Promise<void> {
   }
 
   const skillList = allSkills(project.ws.files);
-  const tools = toolsForMode(TOOLS, session.mode);
+  // MCP: discover tools from enabled servers (cached, failures degrade to skip)
+  const mcpTools = settings.mcpServers.length ? await collectMcpTools(settings.mcpServers) : [];
+  const tools = toolsForMode([...TOOLS, ...mcpTools], session.mode);
   let messages = buildTranscript(session.items);
 
   // --- context compaction ---
@@ -342,7 +356,13 @@ export async function runTurn(sessionId: string): Promise<void> {
       tools,
       hooks,
       decide,
-      execute: (tool, args) => executeTool(tool, args, toolCtx),
+      execute: (tool, args) =>
+        isMcpTool(tool)
+          ? executeMcpTool(settings.mcpServers, tool, (args ?? {}) as Record<string, unknown>).then((result) => ({
+              result,
+              changed: false,
+            }))
+          : executeTool(tool, args, toolCtx),
       title: settings.attributionTitle,
       referer: typeof location !== 'undefined' ? location.origin : undefined,
       maxSteps: 24,
@@ -361,7 +381,7 @@ export async function runTurn(sessionId: string): Promise<void> {
         at: Date.now(),
       });
     } else if (result.stop === 'aborted') {
-      addItem(sessionId, { kind: 'note', id: uid(), text: '⏹ Run aborted.', at: Date.now() });
+      addItem(sessionId, { kind: 'note', id: uid(), text: 'Run stopped.', at: Date.now() });
     }
   } catch (e: any) {
     finalizeLive();
@@ -374,6 +394,9 @@ export async function runTurn(sessionId: string): Promise<void> {
 }
 
 function approvalDescription(tool: string, args: any): string {
+  if (isMcpTool(tool)) {
+    return `External MCP call → ${tool.replace(/^mcp__/, '').replace('__', ' · ')}`;
+  }
   switch (tool) {
     case 'write_file':
       return `Write file ${args?.path ?? ''} (${String(args?.content ?? '').length} chars)`;

@@ -1,16 +1,24 @@
-// ApprovalSheet — bottom-sheet style permission prompt (allow/always/deny).
+// ApprovalSheet — floating glass bottom sheet for permission prompts.
 
 import React from 'react';
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { cancelApproval, resolveApproval } from '../../store/runner';
+import { mono, R, usePalette } from '../theme';
+import { Glass, Icon, type IconName } from '../glass';
 import { useRunState } from '../useRunState';
-import { mono, radius, usePalette } from '../theme';
-import { resolveApproval, cancelApproval } from '../../store/runner';
 
-const CHOICES: { id: 'allow' | 'allow_always' | 'deny' | 'deny_always'; label: string; primary?: boolean; danger?: boolean }[] = [
-  { id: 'allow', label: 'Allow once', primary: true },
-  { id: 'allow_always', label: 'Always allow', primary: false },
-  { id: 'deny', label: 'Deny', primary: false, danger: true },
-  { id: 'deny_always', label: 'Always deny', primary: false, danger: true },
+const CHOICES: {
+  id: 'allow' | 'allow_always' | 'deny' | 'deny_always';
+  label: string;
+  hint: string;
+  icon: IconName;
+  primary?: boolean;
+  danger?: boolean;
+}[] = [
+  { id: 'allow', label: 'Allow once', hint: 'this call only', icon: 'checkmark-circle', primary: true },
+  { id: 'allow_always', label: 'Always allow', hint: 'session-wide for this tool', icon: 'checkmark-done' },
+  { id: 'deny', label: 'Deny', hint: 'reject this call', icon: 'close-circle', danger: true },
+  { id: 'deny_always', label: 'Always deny', hint: 'block this tool for the session', icon: 'ban' },
 ];
 
 export default function ApprovalSheet() {
@@ -22,12 +30,22 @@ export default function ApprovalSheet() {
   return (
     <Modal visible transparent animationType="slide" onRequestClose={cancelApproval}>
       <View style={styles.backdrop}>
-        <View style={[styles.sheet, { backgroundColor: p.card, borderColor: p.border }]}>
-          <View style={[styles.handle, { backgroundColor: p.border }]} />
-          <Text style={[styles.title, { color: p.text }]}>Approve tool call?</Text>
-          <Text style={[styles.desc, { color: p.text }]}>{pending.description}</Text>
-          <View style={[styles.argsBox, { backgroundColor: p.bg2, borderColor: p.border }]}>
-            <Text selectable style={[styles.args, { color: p.sub }]} numberOfLines={10}>
+        <Glass radius={26} strong glow contentStyle={styles.sheet}>
+          <View style={[styles.handle, { backgroundColor: p.glassBorderStrong }]} />
+          <View style={styles.titleRow}>
+            <View style={[styles.badge, { backgroundColor: p.accentSoft }]}>
+              <Icon name="shield-checkmark" size={17} color={p.accent} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.title, { color: p.text }]}>Permission required</Text>
+              <Text style={[styles.desc, { color: p.sub }]} numberOfLines={2}>
+                {pending.description}
+              </Text>
+            </View>
+          </View>
+
+          <View style={[styles.argsBox, { backgroundColor: p.code, borderColor: p.glassBorder }]}>
+            <Text selectable style={[styles.args, { color: p.sub }]} numberOfLines={8}>
               {pending.args}
             </Text>
           </View>
@@ -39,43 +57,47 @@ export default function ApprovalSheet() {
               style={({ pressed }) => [
                 styles.btn,
                 {
-                  backgroundColor: c.primary ? p.accent : p.bg2,
-                  borderColor: c.primary ? p.accent : c.danger ? p.red : p.border,
+                  backgroundColor: c.primary ? p.accent : c.danger ? 'rgba(255,107,107,0.1)' : p.glassTint,
+                  borderColor: c.primary ? p.accent : c.danger ? p.red : p.glassBorder,
                   opacity: pressed ? 0.85 : 1,
                 },
               ]}
             >
-              <Text style={{ color: c.primary ? p.accentText : c.danger ? p.red : p.text, fontWeight: '600', fontSize: 15 }}>
-                {c.label}
-              </Text>
+              <Icon name={c.icon} size={17} color={c.primary ? '#fff' : c.danger ? p.red : p.text} />
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: c.primary ? '#fff' : c.danger ? p.red : p.text, fontWeight: '700', fontSize: 14.5 }}>
+                  {c.label}
+                </Text>
+                <Text style={{ color: c.primary ? 'rgba(255,255,255,0.75)' : p.faint, fontSize: 11, marginTop: 1 }}>
+                  {c.hint}
+                </Text>
+              </View>
             </Pressable>
           ))}
-        </View>
+        </Glass>
       </View>
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
-  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' },
-  sheet: {
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
-    borderWidth: 1,
-    paddingHorizontal: 18,
-    paddingTop: 10,
-    paddingBottom: 28,
-  },
+  backdrop: { flex: 1, backgroundColor: 'rgba(2,5,12,0.55)', justifyContent: 'flex-end', padding: 10, paddingBottom: 18 },
+  sheet: { paddingHorizontal: 18, paddingTop: 10, paddingBottom: 16 },
   handle: { width: 40, height: 4, borderRadius: 2, alignSelf: 'center', marginBottom: 14 },
-  title: { fontSize: 17, fontWeight: '700', marginBottom: 4 },
-  desc: { fontSize: 14, marginBottom: 10 },
-  argsBox: { borderRadius: radius, borderWidth: 1, padding: 10, marginBottom: 14, maxHeight: 160 },
-  args: { fontFamily: mono, fontSize: 11.5, lineHeight: 16 },
+  titleRow: { flexDirection: 'row', gap: 11, alignItems: 'center', marginBottom: 12 },
+  badge: { width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center' },
+  title: { fontSize: 16, fontWeight: '800' },
+  desc: { fontSize: 12.5, marginTop: 2 },
+  argsBox: { borderRadius: R.md, borderWidth: StyleSheet.hairlineWidth, padding: 11, marginBottom: 14, maxHeight: 150 },
+  args: { fontFamily: mono, fontSize: 11.5, lineHeight: 16.5 },
   btn: {
-    borderRadius: radius,
-    borderWidth: 1,
-    paddingVertical: 13,
+    borderRadius: R.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
     alignItems: 'center',
+    flexDirection: 'row',
+    gap: 11,
     marginBottom: 8,
   },
 });

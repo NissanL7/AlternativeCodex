@@ -1,28 +1,20 @@
-// Sessions screen — home. List, fork, delete, new session, first-run key setup.
+// Sessions — glass cards, icon actions, slim setup notice.
 
 import React, { useEffect, useState } from 'react';
-import {
-  Alert,
-  FlatList,
-  Modal,
-  Pressable,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from 'react-native';
+import { Alert, FlatList, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { shortModel } from '../../engine/types';
 import { createSession } from '../../store/runner';
 import { useSessions, type Session } from '../../store/sessions';
 import { useSettings } from '../../store/settings';
-import { radius, usePalette } from '../theme';
+import { mono, R, usePalette } from '../theme';
+import { Glass, Icon, IconButton } from '../glass';
 
 function timeAgo(ts: number): string {
   const s = (Date.now() - ts) / 1000;
-  if (s < 60) return 'just now';
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
+  if (s < 60) return 'now';
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  return `${Math.floor(s / 86400)}d`;
 }
 
 export default function SessionsScreen({ onOpen }: { onOpen(id: string): void }) {
@@ -32,124 +24,112 @@ export default function SessionsScreen({ onOpen }: { onOpen(id: string): void })
   const remove = useSessions((s) => s.remove);
   const fork = useSessions((s) => s.fork);
   const apiKey = useSettings((s) => s.apiKey);
-  const keyValidated = useSettings((s) => s.keyValidated);
   const [menuFor, setMenuFor] = useState<string | null>(null);
 
   const list = order.map((id) => sessions[id]).filter(Boolean) as Session[];
 
   useEffect(() => {
-    // ensure at least one session exists for quick start
     if (list.length === 0) createSession();
   }, []);
 
-  const startNew = () => {
-    const id = createSession();
-    onOpen(id);
-  };
-
   return (
-    <View style={{ flex: 1, backgroundColor: p.bg }}>
+    <View style={{ flex: 1 }}>
+      {/* header */}
+      <View style={styles.header}>
+        <View>
+          <Text style={[styles.kicker, { color: p.faint }]}>POCKETAGENT</Text>
+          <Text style={[styles.title, { color: p.text }]}>Sessions</Text>
+        </View>
+        <IconButton name="add" tone="accent" size={38} iconSize={20} onPress={() => onOpen(createSession())} />
+      </View>
+
       {!apiKey && (
-        <View style={[styles.banner, { backgroundColor: 'rgba(210,153,34,0.12)', borderColor: p.yellow }]}>
-          <Text style={{ color: p.text, fontSize: 13, lineHeight: 18 }}>
-            👋 Welcome! Paste your <Text style={{ fontWeight: '700' }}>OpenRouter API key</Text> in Settings ⚙️ to start
-            chatting with any of 300+ models. Get a key at openrouter.ai/keys.
+        <Glass radius={R.md} style={{ marginHorizontal: 14, marginBottom: 4 }} contentStyle={styles.notice}>
+          <Icon name="key" size={14} color={p.yellow} />
+          <Text style={{ color: p.sub, fontSize: 12.5, flex: 1, lineHeight: 17 }}>
+            Add your OpenRouter key in Settings to start — openrouter.ai/keys
           </Text>
-        </View>
-      )}
-      {apiKey && !keyValidated && (
-        <View style={[styles.banner, { backgroundColor: 'rgba(47,129,247,0.1)', borderColor: p.accent }]}>
-          <Text style={{ color: p.sub, fontSize: 12 }}>Key set but not validated yet — validate it in Settings.</Text>
-        </View>
+        </Glass>
       )}
 
       <FlatList
         data={list}
         keyExtractor={(s) => s.id}
-        contentContainerStyle={{ padding: 14, paddingBottom: 110 }}
+        contentContainerStyle={{ padding: 14, paddingBottom: 170 }}
         ListEmptyComponent={
-          <Text style={{ color: p.sub, textAlign: 'center', marginTop: 60, fontSize: 14 }}>
+          <Text style={{ color: p.faint, textAlign: 'center', marginTop: 60, fontSize: 13.5 }}>
             No sessions yet — tap + to start one.
           </Text>
         }
         renderItem={({ item }) => (
           <Pressable
             onPress={() => onOpen(item.id)}
-            onLongPress={() => setMenuFor(item.id)}
-            style={({ pressed }) => [
-              styles.card,
-              { backgroundColor: p.card, borderColor: p.border, opacity: pressed ? 0.9 : 1 },
-            ]}
+            style={({ pressed }) => [{ opacity: pressed ? 0.85 : 1, marginBottom: 9 }]}
           >
-            <View style={{ flex: 1 }}>
-              <Text style={{ color: p.text, fontSize: 15, fontWeight: '600' }} numberOfLines={1}>
-                {item.title}
-              </Text>
-              <Text style={{ color: p.sub, fontSize: 12, marginTop: 4 }} numberOfLines={1}>
-                {shortModel(item.model)} · {item.mode} · {item.items.filter((i) => i.kind === 'user').length} msgs ·{' '}
-                {timeAgo(item.updatedAt)}
-              </Text>
-              <View style={{ flexDirection: 'row', marginTop: 6, gap: 6 }}>
-                <View style={[styles.tag, { borderColor: p.border }]}>
-                  <Text style={{ color: p.sub, fontSize: 10 }}>
-                    {item.cost > 0 ? `$${item.cost.toFixed(4)}` : 'free'}
+            <Glass radius={R.lg} contentStyle={styles.card}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: p.text, fontSize: 14.5, fontWeight: '700' }} numberOfLines={1}>
+                  {item.title}
+                </Text>
+                <View style={styles.metaRow}>
+                  <Text style={[styles.mono, { color: p.accent }]} numberOfLines={1}>
+                    {shortModel(item.model)}
                   </Text>
+                  <Text style={{ color: p.faint, fontSize: 11.5 }}>· {item.mode}</Text>
+                  <Text style={{ color: p.faint, fontSize: 11.5 }}>· {timeAgo(item.updatedAt)}</Text>
                 </View>
-                <View style={[styles.tag, { borderColor: p.border }]}>
-                  <Text style={{ color: p.sub, fontSize: 10 }}>
-                    {((item.usageP + item.usageC) / 1000).toFixed(1)}k tok
-                  </Text>
-                </View>
-                {item.compactions > 0 && (
-                  <View style={[styles.tag, { borderColor: p.border }]}>
-                    <Text style={{ color: p.sub, fontSize: 10 }}>↻ {item.compactions}</Text>
+                <View style={styles.chipRow}>
+                  <View style={[styles.chip, { borderColor: p.glassBorder }]}>
+                    <Text style={[styles.mono, { color: p.sub, fontSize: 10 }]}>
+                      {item.cost > 0 ? `$${item.cost.toFixed(4)}` : '—'}
+                    </Text>
                   </View>
-                )}
+                  <View style={[styles.chip, { borderColor: p.glassBorder }]}>
+                    <Text style={[styles.mono, { color: p.sub, fontSize: 10 }]}>
+                      {((item.usageP + item.usageC) / 1000).toFixed(1)}k tok
+                    </Text>
+                  </View>
+                  {item.compactions > 0 && (
+                    <View style={[styles.chip, { borderColor: p.glassBorder }]}>
+                      <Text style={[styles.mono, { color: p.sub, fontSize: 10 }]}>compacted ×{item.compactions}</Text>
+                    </View>
+                  )}
+                </View>
               </View>
-            </View>
-            <Pressable
-              onPress={() => setMenuFor(item.id)}
-              hitSlop={10}
-              style={[styles.dots, { borderColor: p.border }]}
-            >
-              <Text style={{ color: p.sub, fontSize: 16, lineHeight: 18 }}>⋯</Text>
-            </Pressable>
+              <Pressable onPress={() => setMenuFor(item.id)} hitSlop={12} style={styles.dots}>
+                <Icon name="ellipsis-horizontal" size={17} color={p.sub} />
+              </Pressable>
+            </Glass>
           </Pressable>
         )}
       />
 
-      <Pressable
-        onPress={startNew}
-        style={({ pressed }) => [styles.fab, { backgroundColor: p.accent, opacity: pressed ? 0.9 : 1 }]}
-      >
-        <Text style={{ color: p.accentText, fontSize: 26, fontWeight: '600', lineHeight: 30 }}>+</Text>
-      </Pressable>
-
       <Modal visible={!!menuFor} transparent animationType="fade" onRequestClose={() => setMenuFor(null)}>
         <Pressable style={styles.backdrop} onPress={() => setMenuFor(null)}>
-          <View style={[styles.menu, { backgroundColor: p.card, borderColor: p.border }]}>
-            <Text style={{ color: p.text, fontWeight: '700', fontSize: 15, marginBottom: 10 }}>
+          <Glass radius={22} strong glow contentStyle={styles.menu}>
+            <Text style={{ color: p.text, fontWeight: '700', fontSize: 15, marginBottom: 12 }} numberOfLines={1}>
               {menuFor ? sessions[menuFor]?.title : ''}
             </Text>
             <MenuItem
-              label="🗂 Open"
+              icon="arrow-forward-circle-outline"
+              label="Open"
               onPress={() => {
                 if (menuFor) onOpen(menuFor);
                 setMenuFor(null);
               }}
             />
             <MenuItem
-              label="⑂ Fork session"
+              icon="git-branch"
+              label="Fork session"
               onPress={() => {
-                if (menuFor) {
-                  const id = fork(menuFor);
-                  setMenuFor(null);
-                  if (id) onOpen(id);
-                } else setMenuFor(null);
+                const id = menuFor ? fork(menuFor) : undefined;
+                setMenuFor(null);
+                if (id) onOpen(id);
               }}
             />
             <MenuItem
-              label="🗑 Delete"
+              icon="trash-outline"
+              label="Delete"
               danger
               onPress={() => {
                 if (!menuFor) return;
@@ -157,64 +137,59 @@ export default function SessionsScreen({ onOpen }: { onOpen(id: string): void })
                 setMenuFor(null);
                 Alert.alert('Delete session?', 'This cannot be undone.', [
                   { text: 'Cancel', style: 'cancel' },
-                  {
-                    text: 'Delete',
-                    style: 'destructive',
-                    onPress: () => {
-                      remove(id);
-                    },
-                  },
+                  { text: 'Delete', style: 'destructive', onPress: () => remove(id) },
                 ]);
               }}
             />
-          </View>
+          </Glass>
         </Pressable>
       </Modal>
     </View>
   );
 }
 
-function MenuItem({ label, onPress, danger }: { label: string; onPress(): void; danger?: boolean }) {
+function MenuItem({
+  icon,
+  label,
+  onPress,
+  danger,
+}: {
+  icon: import('../glass').IconName;
+  label: string;
+  onPress(): void;
+  danger?: boolean;
+}) {
   const p = usePalette();
   return (
     <Pressable
       onPress={onPress}
-      style={({ pressed }) => [styles.menuItem, { backgroundColor: pressed ? p.bg2 : 'transparent' }]}
+      style={({ pressed }) => [styles.menuItem, { backgroundColor: pressed ? p.accentSoft : 'transparent' }]}
     >
-      <Text style={{ color: danger ? p.red : p.text, fontSize: 15 }}>{label}</Text>
+      <Icon name={icon} size={17} color={danger ? p.red : p.text} />
+      <Text style={{ color: danger ? p.red : p.text, fontSize: 14.5, fontWeight: '600', flex: 1 }}>{label}</Text>
     </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
-  banner: { margin: 14, marginBottom: 0, borderRadius: radius, borderWidth: 1, padding: 12 },
-  card: {
-    borderRadius: radius,
-    borderWidth: 1,
-    padding: 14,
-    marginBottom: 10,
+  header: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    justifyContent: 'space-between',
+    paddingHorizontal: 18,
+    paddingTop: 58,
+    paddingBottom: 10,
   },
-  tag: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
-  dots: { borderWidth: 1, borderRadius: 8, width: 32, height: 32, alignItems: 'center', justifyContent: 'center' },
-  fab: {
-    position: 'absolute',
-    right: 20,
-    bottom: 24,
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    alignItems: 'center',
-    justifyContent: 'center',
-    elevation: 4,
-    shadowColor: '#000',
-    shadowOpacity: 0.3,
-    shadowRadius: 6,
-    shadowOffset: { width: 0, height: 3 },
-  },
-  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', padding: 30 },
-  menu: { borderRadius: 14, borderWidth: 1, padding: 14 },
-  menuItem: { borderRadius: 8, paddingVertical: 11, paddingHorizontal: 8, marginBottom: 2 },
+  kicker: { fontSize: 10, fontWeight: '800', letterSpacing: 1.6 },
+  title: { fontSize: 26, fontWeight: '800', marginTop: 3 },
+  notice: { flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 12, paddingVertical: 10, marginBottom: 6 },
+  card: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 15, paddingVertical: 14 },
+  metaRow: { flexDirection: 'row', gap: 5, marginTop: 5, alignItems: 'center' },
+  mono: { fontFamily: mono, fontSize: 11.5 },
+  chipRow: { flexDirection: 'row', gap: 6, marginTop: 9, flexWrap: 'wrap' },
+  chip: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 7, paddingHorizontal: 7, paddingVertical: 2.5 },
+  dots: { width: 32, height: 32, alignItems: 'center', justifyContent: 'center' },
+  backdrop: { flex: 1, backgroundColor: 'rgba(2,5,12,0.55)', justifyContent: 'center', padding: 32 },
+  menu: { padding: 16 },
+  menuItem: { flexDirection: 'row', alignItems: 'center', gap: 11, borderRadius: R.sm, paddingVertical: 12, paddingHorizontal: 10, marginBottom: 3 },
 });

@@ -3,6 +3,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import type { McpServerConfig } from '../engine/mcp';
 import { DEFAULT_BASE_URL } from '../engine/orouter';
 import type { Effect } from '../engine/permissions';
 import type { Mode } from '../engine/types';
@@ -24,6 +25,7 @@ interface SettingsState {
   keyUsage?: number;
   keyLimit?: number | null;
   permissionDefaults: Record<string, Effect>;
+  mcpServers: McpServerConfig[];
   onboarded: boolean;
 
   set(p: Partial<SettingsState>): void;
@@ -42,6 +44,7 @@ const defaults: Omit<SettingsState, 'set' | 'reset'> = {
   attributionTitle: 'PocketAgent',
   keyValidated: false,
   permissionDefaults: {},
+  mcpServers: [],
   onboarded: false,
 };
 

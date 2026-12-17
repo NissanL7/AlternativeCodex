@@ -44,7 +44,7 @@ function InlineText({ s, style, colorFor }: { s: string; style?: any; colorFor?:
         if (part.t === 'em') return <Text key={i} style={{ fontStyle: 'italic' }}>{part.v}</Text>;
         if (part.t === 'code')
           return (
-            <Text key={i} style={{ fontFamily: mono, fontSize: base - 1, backgroundColor: p.border + '55', color: p.purple }}>
+            <Text key={i} style={{ fontFamily: mono, fontSize: base - 1, backgroundColor: p.glassBorder + '55', color: p.purple }}>
               {part.v}
             </Text>
           );
@@ -84,7 +84,7 @@ export default function Markdown({ text, fontSize = 15 }: Props) {
         while (i < lines.length && !/^```\s*$/.test(lines[i])) body.push(lines[i++]);
         i++; // closing fence
         out.push(
-          <View key={key++} style={[styles.codeBlock, { backgroundColor: p.bg2, borderColor: p.border }]}>
+          <View key={key++} style={[styles.codeBlock, { backgroundColor: p.code, borderColor: p.glassBorder }]}>
             {lang ? (
               <Text style={[styles.lang, { color: p.sub }]}>{lang}</Text>
             ) : null}
@@ -121,7 +121,7 @@ export default function Markdown({ text, fontSize = 15 }: Props) {
 
       // hr
       if (/^(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
-        out.push(<View key={key++} style={[styles.hr, { backgroundColor: p.border }]} />);
+        out.push(<View key={key++} style={[styles.hr, { backgroundColor: p.glassBorder }]} />);
         i++;
         continue;
       }

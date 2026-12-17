@@ -33,10 +33,16 @@ export function isMutating(name: string): boolean {
   return MUTATING_TOOLS.has(name);
 }
 
+/** MCP tools (mcp__server__tool) can have external side effects. */
+export function isMcpToolName(name: string): boolean {
+  return name.startsWith('mcp__');
+}
+
 /** Filter the full tool list for what the model may even see in this mode. */
 export function toolsForMode(all: ToolDef[], mode: Mode): ToolDef[] {
   if (mode === 'readonly') return all.filter((t) => isReadTool(t.name) || t.name === 'task');
-  if (mode === 'plan') return all.filter((t) => !isMutating(t.name));
+  // plan = analysis only: no file writes, no JS, no external MCP calls
+  if (mode === 'plan') return all.filter((t) => !isMutating(t.name) && !isMcpToolName(t.name));
   return all;
 }
 
@@ -47,6 +53,12 @@ export function modeDecision(mode: Mode, tool: string): Effect {
     if (mode === 'auto') return 'allow';
     if (mode === 'readonly') return 'deny';
     return 'ask'; // build
+  }
+  // MCP tools hit external systems — always confirm outside of auto mode
+  if (isMcpToolName(tool)) {
+    if (mode === 'auto') return 'allow';
+    if (mode === 'plan' || mode === 'readonly') return 'deny';
+    return 'ask';
   }
   // task (subagent) — read-only child loop; still worth confirming in build mode
   if (tool === 'task') return mode === 'auto' || mode === 'plan' ? 'allow' : 'ask';

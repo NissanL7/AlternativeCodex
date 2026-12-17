@@ -1,181 +1,173 @@
-// Models screen — OpenRouter catalog: search, tool-capability filter, pricing.
+// Models — glass modal over the live OpenRouter catalog, grouped by capability.
 
-import React, { useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { loadModels } from '../../store/runner';
-import { useRunState } from '../useRunState';
-import { radius, usePalette } from '../theme';
+import { useEffect, useMemo, useState } from 'react';
+import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { listModels } from '../../engine/orouter';
+import type { ORModel } from '../../engine/types';
+import { useSettings } from '../../store/settings';
+import { mono, R, usePalette } from '../theme';
+import { Glass, Icon, IconButton } from '../glass';
 
 interface Props {
   visible: boolean;
   selected?: string;
-  onSelect(modelId: string): void;
+  onSelect(id: string): void;
   onClose(): void;
-  mode?: 'session' | 'default';
+  mode: 'default' | 'session';
 }
 
-function price(perToken: string | undefined): string {
-  const v = parseFloat(perToken ?? '0');
-  if (!v) return '';
-  const perM = v * 1_000_000;
-  if (perM < 0.01) return `$${perM.toFixed(4)}/M`;
-  if (perM < 1) return `$${perM.toFixed(2)}/M`;
-  return `$${perM.toFixed(1)}/M`;
-}
-
-export default function ModelsScreen({ visible, selected, onSelect, onClose, mode = 'session' }: Props) {
+export default function ModelsScreen({ visible, selected, onSelect, onClose, mode }: Props) {
   const p = usePalette();
-  const { models, modelsError } = useRunState();
+  const [models, setModels] = useState<ORModel[]>([]);
   const [q, setQ] = useState('');
-  const [toolsOnly, setToolsOnly] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = async () => {
+    setLoading(true);
+    setError(null);
+    const list = await listModels(useSettings.getState().baseUrl);
+    setModels(list);
+    if (!list.length) setError('Could not fetch model catalog — check network or API key.');
+    setLoading(false);
+  };
 
   useEffect(() => {
-    if (visible) loadModels();
+    if (!visible) return;
+    if (!models.length) refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible]);
 
-  const filtered = useMemo(() => {
-    if (!models) return [];
+  const groups = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    return models.filter((m) => {
-      if (toolsOnly && !(m.supported_parameters ?? []).includes('tools')) return false;
-      if (!needle) return true;
-      return m.id.toLowerCase().includes(needle) || (m.name ?? '').toLowerCase().includes(needle);
-    });
-  }, [models, q, toolsOnly]);
+    const filtered = needle
+      ? models.filter((m) => (m.name ?? '').toLowerCase().includes(needle) || m.id.toLowerCase().includes(needle))
+      : models;
+    const g: Record<string, ORModel[]> = { 'coding agents': [], vision: [], 'text · cheap': [], other: [] };
+    const tools = (m: ORModel) => (m.supported_parameters ?? []).includes('tools');
+    const imageIn = (m: ORModel) => m.architecture?.input_modalities?.includes('image');
+    const cheap = (m: ORModel) => {
+      const perM = parseFloat(m.pricing?.prompt ?? '0') * 1_000_000;
+      return (m.context_length ?? 0) >= 64000 && perM > 0 && perM < 3;
+    };
+    for (const m of filtered) {
+      if (tools(m) && imageIn(m)) g['coding agents'].push(m);
+      else if (imageIn(m)) g.vision.push(m);
+      else if (tools(m)) g['coding agents'].push(m);
+      else if (cheap(m)) g['text · cheap'].push(m);
+      else g.other.push(m);
+    }
+    return g;
+  }, [models, q]);
 
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
-      <View style={{ flex: 1, backgroundColor: p.bg }}>
-        <View style={[styles.header, { borderBottomColor: p.border }]}>
-          <Pressable onPress={onClose} hitSlop={10}>
-            <Text style={{ color: p.accent, fontSize: 16 }}>Close</Text>
-          </Pressable>
-          <Text style={{ color: p.text, fontWeight: '700', fontSize: 16 }}>
-            {mode === 'default' ? 'Default model' : 'Switch model'}
-          </Text>
-          <View style={{ width: 52 }} />
-        </View>
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      <View style={styles.backdrop}>
+        <Glass radius={26} strong glow style={styles.sheet} contentStyle={{ paddingBottom: 12 }}>
+          <View style={[styles.handle, { backgroundColor: p.glassBorderStrong }]} />
+          <View style={styles.headerRow}>
+            <View>
+              <Text style={{ color: p.text, fontSize: 17, fontWeight: '800' }}>
+                {mode === 'default' ? 'Default model' : 'Session model'}
+              </Text>
+              <Text style={{ color: p.faint, fontSize: 11.5, marginTop: 2 }}>
+                live from OpenRouter · tool-capable first
+              </Text>
+            </View>
+            <View style={{ flexDirection: 'row', gap: 7 }}>
+              <IconButton name="refresh" size={34} iconSize={16} onPress={refresh} />
+              <IconButton name="close" size={34} iconSize={17} onPress={onClose} />
+            </View>
+          </View>
 
-        <View style={{ padding: 12, gap: 10 }}>
           <TextInput
             value={q}
             onChangeText={setQ}
-            placeholder="Search models… (e.g. claude, deepseek, free)"
-            placeholderTextColor={p.sub}
-            style={[styles.search, { backgroundColor: p.card, borderColor: p.border, color: p.text }]}
-            autoCapitalize="none"
-            autoCorrect={false}
+            placeholder="Search models"
+            placeholderTextColor={p.faint}
+            style={[styles.search, { backgroundColor: p.code, borderColor: p.glassBorder, color: p.text }]}
           />
-          <View style={{ flexDirection: 'row', gap: 8 }}>
-            <FilterChip label="Tool-calling only" on={toolsOnly} onPress={() => setToolsOnly(!toolsOnly)} />
-            <Text style={{ color: p.sub, fontSize: 12, alignSelf: 'center' }}>
-              {models ? `${filtered.length} / ${models.length}` : 'loading…'}
-            </Text>
-          </View>
-        </View>
 
-        {!models && !modelsError && (
-          <ActivityIndicator style={{ marginTop: 40 }} color={p.accent} />
-        )}
-        {!!modelsError && (
-          <Text style={{ color: p.red, textAlign: 'center', marginTop: 30, paddingHorizontal: 30 }}>
-            {modelsError}
-          </Text>
-        )}
-
-        <FlatList
-          data={filtered}
-          keyExtractor={(m) => m.id}
-          contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 40 }}
-          keyboardShouldPersistTaps="handled"
-          renderItem={({ item }) => {
-            const isSel = item.id === selected;
-            const tools = (item.supported_parameters ?? []).includes('tools');
-            const ctx = item.context_length ? (item.context_length >= 1000 ? `${Math.round(item.context_length / 1000)}k` : String(item.context_length)) : '?';
-            return (
-              <Pressable
-                onPress={() => {
-                  onSelect(item.id);
-                  onClose();
-                }}
-                style={({ pressed }) => [
-                  styles.row,
-                  {
-                    backgroundColor: isSel ? 'rgba(47,129,247,0.12)' : p.card,
-                    borderColor: isSel ? p.accent : p.border,
-                    opacity: pressed ? 0.9 : 1,
-                  },
-                ]}
-              >
-                <View style={{ flex: 1 }}>
-                  <Text style={{ color: p.text, fontWeight: '600', fontSize: 14 }} numberOfLines={1}>
-                    {item.name ?? item.id} {isSel ? '✓' : ''}
-                  </Text>
-                  <Text style={{ color: p.sub, fontSize: 11, marginTop: 2 }} numberOfLines={1}>
-                    {item.id}
-                  </Text>
-                  <View style={{ flexDirection: 'row', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
-                    <Badge text={`${ctx} ctx`} color={p.sub} border={p.border} />
-                    <Badge text={price(item.pricing?.prompt) || 'free?'} color={p.sub} border={p.border} />
-                    <Badge
-                      text={tools ? 'tools ✓' : 'no tools'}
-                      color={tools ? p.green : p.red}
-                      border={tools ? p.green : p.red}
-                    />
-                    {(item.architecture?.input_modalities ?? []).includes('image') && (
-                      <Badge text="vision" color={p.purple} border={p.purple} />
-                    )}
-                  </View>
-                </View>
+          {loading && (
+            <View style={styles.center}>
+              <ActivityIndicator color={p.accent} />
+              <Text style={{ color: p.faint, fontSize: 12.5, marginTop: 8 }}>loading catalog…</Text>
+            </View>
+          )}
+          {!!error && !loading && (
+            <View style={styles.center}>
+              <Icon name="warning" size={24} color={p.yellow} />
+              <Text style={{ color: p.sub, fontSize: 13, marginTop: 8, textAlign: 'center', paddingHorizontal: 24 }}>{error}</Text>
+              <Pressable onPress={refresh} style={[styles.retry, { borderColor: p.accent }]}>
+                <Text style={{ color: p.accent, fontWeight: '700', fontSize: 13 }}>Retry</Text>
               </Pressable>
-            );
-          }}
-        />
+            </View>
+          )}
+
+          {!loading && !error && (
+            <ScrollView style={{ maxHeight: 480 }} contentContainerStyle={{ paddingBottom: 10 }}>
+              {(Object.keys(groups) as (keyof typeof groups)[]).map((g) =>
+                groups[g].length ? (
+                  <View key={g}>
+                    <Text style={[styles.groupLabel, { color: p.faint }]}>{g.toUpperCase()}</Text>
+                    {groups[g].map((m) => {
+                      const on = selected === m.id;
+                      return (
+                        <Pressable
+                          key={m.id}
+                          onPress={() => {
+                            onSelect(m.id);
+                            onClose();
+                          }}
+                          style={({ pressed }) => [
+                            styles.row,
+                            {
+                              backgroundColor: on ? p.accentSoft : pressed ? p.glassTint : 'transparent',
+                              borderColor: on ? p.accent : 'transparent',
+                            },
+                          ]}
+                        >
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ color: p.text, fontSize: 14.5, fontWeight: '700' }} numberOfLines={1}>
+                              {m.name ?? m.id}
+                            </Text>
+                            <Text style={{ color: p.faint, fontFamily: mono, fontSize: 10.5, marginTop: 2 }} numberOfLines={1}>
+                              {m.id} · ctx {(((m.context_length ?? 0) / 1000) | 0)}k
+                              {m.pricing?.prompt ? ` · $${(parseFloat(m.pricing.prompt) * 1e6).toFixed(2)}/M` : ''}
+                            </Text>
+                          </View>
+                          {on && <Icon name="checkmark-circle" size={19} color={p.accent} />}
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                ) : null,
+              )}
+            </ScrollView>
+          )}
+        </Glass>
       </View>
     </Modal>
   );
 }
 
-function Badge({ text, color, border }: { text: string; color: string; border: string }) {
-  return (
-    <View style={{ borderWidth: 1, borderColor: border, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 1 }}>
-      <Text style={{ color, fontSize: 10 }}>{text}</Text>
-    </View>
-  );
-}
-
-function FilterChip({ label, on, onPress }: { label: string; on: boolean; onPress(): void }) {
-  const p = usePalette();
-  return (
-    <Pressable
-      onPress={onPress}
-      style={{
-        borderWidth: 1,
-        borderColor: on ? p.accent : p.border,
-        backgroundColor: on ? 'rgba(47,129,247,0.12)' : p.card,
-        borderRadius: 20,
-        paddingHorizontal: 12,
-        paddingVertical: 6,
-      }}
-    >
-      <Text style={{ color: on ? p.accent : p.sub, fontSize: 12, fontWeight: '600' }}>
-        {on ? '✓ ' : ''}
-        {label}
-      </Text>
-    </Pressable>
-  );
-}
-
 const styles = StyleSheet.create({
-  header: {
+  backdrop: { flex: 1, backgroundColor: 'rgba(2,5,12,0.6)', justifyContent: 'center', padding: 12 },
+  sheet: { paddingHorizontal: 16, paddingTop: 10 },
+  handle: { width: 40, height: 4, borderRadius: 2, alignSelf: 'center', marginBottom: 14 },
+  headerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 },
+  search: { borderWidth: StyleSheet.hairlineWidth, borderRadius: R.pill, paddingHorizontal: 15, paddingVertical: 10, fontSize: 14, marginBottom: 8 },
+  center: { alignItems: 'center', paddingVertical: 34 },
+  retry: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 18, paddingVertical: 9, marginTop: 14 },
+  groupLabel: { fontSize: 10.5, fontWeight: '800', letterSpacing: 1.3, marginTop: 14, marginBottom: 6, marginLeft: 6 },
+  row: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingTop: 54,
-    paddingBottom: 12,
-    borderBottomWidth: 1,
+    gap: 10,
+    borderWidth: 1,
+    borderRadius: R.md,
+    paddingHorizontal: 13,
+    paddingVertical: 11.5,
+    marginBottom: 6,
   },
-  search: { borderWidth: 1, borderRadius: radius, paddingHorizontal: 14, paddingVertical: 11, fontSize: 15 },
-  row: { borderWidth: 1, borderRadius: radius, padding: 12, marginBottom: 8 },
 });

@@ -1,4 +1,5 @@
-// Chat screen — streaming transcript, tool cards, approvals, composer, slash commands.
+// Chat — glass header pills, gradient user bubbles, glass tool cards,
+// floating composer with gradient send button. Ionicons only.
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -13,19 +14,12 @@ import {
   View,
 } from 'react-native';
 import { MODE_LABEL, shortModel, type Mode } from '../../engine/types';
-import {
-  abortRun,
-  cycleMode,
-  redoLastChange,
-  runTurn,
-  sendMessage,
-  setSessionMode,
-  undoLastChange,
-} from '../../store/runner';
+import { abortRun, cycleMode, redoLastChange, runTurn, sendMessage, setSessionMode, undoLastChange } from '../../store/runner';
 import { useSessions, type Item } from '../../store/sessions';
 import { useSettings } from '../../store/settings';
 import { useWorkspace } from '../../store/workspaceStore';
-import { mono, radius, usePalette } from '../theme';
+import { mono, R, usePalette } from '../theme';
+import { Glass, GradientButton, Icon, Pill, type IconName } from '../glass';
 import { useRunState } from '../useRunState';
 import ApprovalSheet from '../components/ApprovalSheet';
 import Markdown from '../components/Markdown';
@@ -33,22 +27,22 @@ import ToolCard from '../components/ToolCard';
 
 const SLASH = [
   { cmd: '/model', desc: 'switch model' },
-  { cmd: '/plan', desc: 'plan mode (read-only analysis)' },
-  { cmd: '/build', desc: 'build mode (asks before edits)' },
-  { cmd: '/auto', desc: 'auto mode (no prompts)' },
-  { cmd: '/readonly', desc: 'read-only tools only' },
-  { cmd: '/undo', desc: 'undo last file change' },
+  { cmd: '/plan', desc: 'analysis only' },
+  { cmd: '/build', desc: 'ask before edits' },
+  { cmd: '/auto', desc: 'no prompts' },
+  { cmd: '/readonly', desc: 'read tools only' },
+  { cmd: '/undo', desc: 'undo file change' },
   { cmd: '/redo', desc: 'redo' },
-  { cmd: '/clear', desc: 'clear this transcript' },
+  { cmd: '/clear', desc: 'clear transcript' },
   { cmd: '/help', desc: 'list commands' },
   { cmd: '/new', desc: 'new session' },
 ];
 
-const SUGGESTIONS = [
-  'List my files and explain the project',
-  'Create TODO.md with 3 tasks for a habit tracker app',
-  'Write a JS debounce function in src/debounce.js and verify it with run_js',
-  'Review my code for bugs',
+const SUGGESTIONS: { icon: IconName; text: string }[] = [
+  { icon: 'folder-open', text: 'List my files and explain the project' },
+  { icon: 'checkbox', text: 'Create TODO.md with 3 tasks for a habit tracker' },
+  { icon: 'flash', text: 'Write debounce() in src/debounce.js and verify with run_js' },
+  { icon: 'shield-checkmark', text: 'Review my code for bugs' },
 ];
 
 interface Props {
@@ -70,11 +64,12 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
 
   const items = session?.items ?? [];
   const isRunning = run.running && run.sessionId === sessionId;
+  const lastLen = items.length ? items[items.length - 1].kind === 'assistant' ? (items[items.length - 1] as any).text?.length ?? 0 : 0 : 0;
 
   useEffect(() => {
-    const t = setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 120);
+    const t = setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 100);
     return () => clearTimeout(t);
-  }, [items.length, items[items.length - 1]?.kind === 'assistant' ? (items[items.length - 1] as any).text?.length : 0]);
+  }, [items.length, lastLen]);
 
   const slashMatches = useMemo(() => {
     if (!text.startsWith('/')) return [];
@@ -84,10 +79,10 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
 
   if (!session) {
     return (
-      <View style={{ flex: 1, backgroundColor: p.bg, alignItems: 'center', justifyContent: 'center' }}>
+      <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
         <Text style={{ color: p.sub }}>Session not found</Text>
-        <Pressable onPress={onBack}>
-          <Text style={{ color: p.accent, marginTop: 10 }}>← Back</Text>
+        <Pressable onPress={onBack} style={{ marginTop: 12 }}>
+          <Text style={{ color: p.accent, fontWeight: '600' }}>Back to sessions</Text>
         </Pressable>
       </View>
     );
@@ -97,7 +92,6 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
     const t = text.trim();
     if (!t || isRunning) return;
 
-    // slash commands
     if (t.startsWith('/')) {
       const cmd = t.split(/\s/)[0];
       const note = (msg: string) =>
@@ -117,13 +111,13 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
           return;
         case '/undo': {
           const label = undoLastChange(session.projectId);
-          note(label ? `↩ Undid: ${label}` : 'Nothing to undo');
+          note(label ? `Undid: ${label}` : 'Nothing to undo');
           setText('');
           return;
         }
         case '/redo': {
           const label = redoLastChange(session.projectId);
-          note(label ? `↪ Redid: ${label}` : 'Nothing to redo');
+          note(label ? `Redid: ${label}` : 'Nothing to redo');
           setText('');
           return;
         }
@@ -140,7 +134,7 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
           setText('');
           return;
         default:
-          break; // unknown slash → send as plain text
+          break;
       }
     }
 
@@ -148,134 +142,162 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
     await sendMessage(sessionId, t);
   };
 
+  const modeTone: Record<Mode, 'ok' | 'warn' | 'danger' | 'neutral'> = {
+    build: 'ok',
+    plan: 'warn',
+    auto: 'danger',
+    readonly: 'neutral',
+  };
+
   const renderItem = ({ item }: { item: Item }) => {
     switch (item.kind) {
       case 'user':
         return (
-          <View style={[styles.bubbleUser, { backgroundColor: p.bubbleUser }]}>
-            <Text style={{ color: '#fff', fontSize: 15, lineHeight: 21 }}>{item.text}</Text>
+          <View style={styles.userWrap}>
+            <LinearGradientBubble>
+              <Text style={styles.userText}>{item.text}</Text>
+            </LinearGradientBubble>
           </View>
         );
       case 'assistant':
         return (
-          <View style={{ marginVertical: 4, maxWidth: '100%' }}>
+          <View style={{ marginVertical: 5 }}>
             {item.text ? (
               <Markdown text={item.text} />
             ) : item.streaming ? (
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
                 <ActivityIndicator size="small" color={p.accent} />
-                <Text style={{ color: p.sub, fontSize: 13 }}>thinking…</Text>
+                <Text style={{ color: p.sub, fontSize: 12.5 }}>thinking</Text>
               </View>
             ) : null}
-            {item.toolCalls && item.toolCalls.length > 0 && (
-              <Text style={{ color: p.sub, fontSize: 11, marginTop: 4 }}>
-                🔧 {item.toolCalls.length} tool call{item.toolCalls.length > 1 ? 's' : ''} →
-              </Text>
-            )}
-            {(item.usage || item.cost) && !item.streaming && (
-              <Text style={{ color: p.sub, fontSize: 10.5, marginTop: 4, fontFamily: mono }}>
-                {shortModel(item.model)}
-                {item.usage ? ` · ↑${item.usage.p} ↓${item.usage.c} tok` : ''}
-                {item.cost ? ` · $${item.cost.toFixed(5)}` : ''}
-              </Text>
-            )}
+            {(item.toolCalls?.length || item.usage) && !item.streaming ? (
+              <View style={styles.metaRow}>
+                {item.toolCalls && item.toolCalls.length > 0 && (
+                  <Pill>
+                    <Icon name="construct" size={10} color={p.sub} />
+                    {item.toolCalls.length} call{item.toolCalls.length > 1 ? 's' : ''}
+                  </Pill>
+                )}
+                {item.usage && (
+                  <Pill>
+                    <Text style={{ fontFamily: mono, color: p.faint, fontSize: 10 }}>
+                      ↑{item.usage.p} ↓{item.usage.c}
+                      {item.cost ? ` · $${item.cost.toFixed(5)}` : ''}
+                    </Text>
+                  </Pill>
+                )}
+              </View>
+            ) : null}
           </View>
         );
       case 'tool':
         return <ToolCard item={item} />;
       case 'note':
         return (
-          <Text style={{ color: p.sub, fontSize: 12, textAlign: 'center', marginVertical: 6, fontStyle: 'italic' }}>
-            {item.text}
-          </Text>
+          <View style={styles.noteWrap}>
+            <Icon name="information-circle-outline" size={13} color={p.faint} />
+            <Text style={{ color: p.faint, fontSize: 12, flex: 1, textAlign: 'center' }}>{item.text}</Text>
+            <View style={{ width: 13 }} />
+          </View>
         );
       case 'error':
         return (
-          <View style={[styles.err, { borderColor: p.red, backgroundColor: 'rgba(248,81,73,0.08)' }]}>
-            <Text style={{ color: p.red, fontSize: 13, lineHeight: 18 }}>{item.text}</Text>
-          </View>
+          <Glass radius={R.md} style={{ marginVertical: 6 }} contentStyle={styles.errContent}>
+            <Icon name="warning" size={15} color={p.red} />
+            <Text style={{ color: p.red, fontSize: 13, lineHeight: 18.5, flex: 1 }}>{item.text}</Text>
+          </Glass>
         );
     }
   };
 
   return (
-    <View style={{ flex: 1, backgroundColor: p.bg }}>
-      {/* header */}
-      <View style={[styles.header, { borderBottomColor: p.border, backgroundColor: p.bg2 }]}>
-        <View style={styles.headerRow}>
-          <Pressable onPress={onBack} hitSlop={10} style={styles.back}>
-            <Text style={{ color: p.accent, fontSize: 22, lineHeight: 24 }}>‹</Text>
-            <Text style={{ color: p.accent, fontSize: 14 }}>Sessions</Text>
-          </Pressable>
-          <Text style={{ color: p.text, fontWeight: '700', fontSize: 14, flex: 1, textAlign: 'center' }} numberOfLines={1}>
-            {session.title}
-          </Text>
-          <View style={{ width: 74 }} />
-        </View>
-        <View style={styles.pills}>
-          <Pressable onPress={() => cycleMode(sessionId)} style={[styles.pill, { borderColor: p.border }]}>
-            <Text style={{ color: modeColor(session.mode, p), fontSize: 11.5, fontWeight: '700' }}>
-              {MODE_LABEL[session.mode]} ▸
-            </Text>
-          </Pressable>
-          <Pressable onPress={onOpenModels} style={[styles.pill, { borderColor: p.border }]}>
-            <Text style={{ color: p.accent, fontSize: 11.5, fontWeight: '600' }} numberOfLines={1}>
-              {shortModel(session.model)} ▾
-            </Text>
-          </Pressable>
-          <View style={[styles.pill, { borderColor: p.border }]}>
-            <Text style={{ color: p.sub, fontSize: 11.5 }}>
-              ${session.cost.toFixed(4)} · {((session.usageP + session.usageC) / 1000).toFixed(1)}k
-            </Text>
-          </View>
-          {isRunning ? (
-            <Pressable onPress={abortRun} style={[styles.pill, { borderColor: p.red }]}>
-              <Text style={{ color: p.red, fontSize: 11.5, fontWeight: '700' }}>■ Stop</Text>
+    <View style={{ flex: 1 }}>
+      {/* glass header */}
+      <View style={styles.headerWrap} pointerEvents="box-none">
+        <Glass radius={R.lg} strong glow contentStyle={styles.header}>
+          <View style={styles.headerTop}>
+            <Pressable onPress={onBack} hitSlop={10} style={styles.backBtn}>
+              <Icon name="chevron-back" size={22} color={p.accent} />
+              <Text style={{ color: p.accent, fontSize: 14, fontWeight: '600' }}>Sessions</Text>
             </Pressable>
-          ) : (
-            items.some((i) => i.kind === 'assistant') && (
-              <Pressable onPress={() => runTurn(sessionId)} style={[styles.pill, { borderColor: p.border }]}>
-                <Text style={{ color: p.green, fontSize: 11.5, fontWeight: '700' }}>↻ continue</Text>
-              </Pressable>
-            )
-          )}
-        </View>
+            <Text style={{ color: p.text, fontWeight: '700', fontSize: 14.5, flex: 1, textAlign: 'center' }} numberOfLines={1}>
+              {session.title}
+            </Text>
+            <View style={{ width: 96 }} />
+          </View>
+          <View style={styles.pillRow}>
+            <Pill tone={modeTone[session.mode]} onPress={() => cycleMode(sessionId)}>
+              {MODE_LABEL[session.mode]}
+              <Icon name="chevron-down" size={11} color={p.sub} />
+            </Pill>
+            <Pill tone="accent" onPress={onOpenModels}>
+              <Icon name="sparkles" size={11} color={p.accent} />
+              {shortModel(session.model)}
+              <Icon name="chevron-down" size={11} color={p.accent} />
+            </Pill>
+            {isRunning ? (
+              <Pill tone="danger" onPress={abortRun}>
+                <Icon name="stop" size={10} color={p.red} />
+                Stop
+              </Pill>
+            ) : (
+              <Pill>
+                <Text style={{ fontFamily: mono, color: p.sub, fontSize: 10.5 }}>
+                  ${session.cost.toFixed(4)} · {((session.usageP + session.usageC) / 1000).toFixed(1)}k
+                </Text>
+              </Pill>
+            )}
+            {!isRunning && items.some((i) => i.kind === 'assistant') && (
+              <Pill tone="ok" onPress={() => runTurn(sessionId)}>
+                <Icon name="refresh" size={11} color={p.green} />
+                continue
+              </Pill>
+            )}
+          </View>
+        </Glass>
       </View>
 
       {!apiKey && (
-        <Pressable onPress={onOpenSettings} style={[styles.noKey, { borderColor: p.yellow, backgroundColor: 'rgba(210,153,34,0.1)' }]}>
-          <Text style={{ color: p.text, fontSize: 13 }}>
-            ⚠️ No API key configured — <Text style={{ color: p.accent, fontWeight: '600' }}>open Settings</Text> to paste
-            your OpenRouter key.
-          </Text>
+        <Pressable onPress={onOpenSettings} style={styles.noKeyWrap}>
+          <Glass radius={R.md} contentStyle={styles.noKey}>
+            <Icon name="warning" size={15} color={p.yellow} />
+            <Text style={{ color: p.text, fontSize: 12.5, flex: 1 }}>
+              No API key — <Text style={{ color: p.accent, fontWeight: '700' }}>open Settings</Text> to add your
+              OpenRouter key.
+            </Text>
+          </Glass>
         </Pressable>
       )}
 
-      {/* transcript */}
       <FlatList
         ref={listRef}
         data={items}
         keyExtractor={(i) => i.id}
         renderItem={renderItem}
-        contentContainerStyle={{ padding: 14, paddingBottom: 10, flexGrow: 1 }}
+        contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 8, paddingBottom: 12, flexGrow: 1 }}
         ListEmptyComponent={
-          <View style={{ marginTop: 40, gap: 10 }}>
-            <Text style={{ color: p.text, fontSize: 17, fontWeight: '700', textAlign: 'center' }}>
+          <View style={{ marginTop: 48, gap: 11, paddingHorizontal: 6 }}>
+            <View style={[styles.emptyIcon, { backgroundColor: p.accentSoft, borderColor: p.accent }]}>
+              <Icon name="terminal" size={26} color={p.accent} />
+            </View>
+            <Text style={{ color: p.text, fontSize: 18, fontWeight: '800', textAlign: 'center' }}>
               What should we build?
             </Text>
-            <Text style={{ color: p.sub, fontSize: 13, textAlign: 'center', marginBottom: 8 }}>
-              Workspace: {project?.name ?? '—'} · mode {MODE_LABEL[session.mode]}
+            <Text style={{ color: p.sub, fontSize: 12.5, textAlign: 'center', marginBottom: 10 }}>
+              {project?.name ?? 'workspace'} · {MODE_LABEL[session.mode]} mode
             </Text>
             {SUGGESTIONS.map((s) => (
               <Pressable
-                key={s}
-                onPress={() => sendMessage(sessionId, s)}
+                key={s.text}
+                onPress={() => sendMessage(sessionId, s.text)}
                 style={({ pressed }) => [
                   styles.suggestion,
-                  { borderColor: p.border, backgroundColor: p.card, opacity: pressed ? 0.8 : 1 },
+                  { backgroundColor: pressed ? p.accentSoft : p.glassTint, borderColor: p.glassBorder },
                 ]}
               >
-                <Text style={{ color: p.text, fontSize: 13.5, lineHeight: 19 }}>{s}</Text>
+                <Icon name={s.icon} size={15} color={p.accent} />
+                <Text style={{ color: p.text, fontSize: 13.5, flex: 1, lineHeight: 18.5 }}>{s.text}</Text>
+                <Icon name="arrow-forward" size={13} color={p.faint} />
               </Pressable>
             ))}
           </View>
@@ -285,50 +307,45 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
       {isRunning && !run.pending && (
         <View style={styles.runningBar}>
           <ActivityIndicator size="small" color={p.accent} />
-          <Text style={{ color: p.sub, fontSize: 12 }}>agent working — tools appear below as they run…</Text>
+          <Text style={{ color: p.sub, fontSize: 11.5 }}>agent working</Text>
         </View>
       )}
 
-      {/* slash popup */}
       {slashMatches.length > 0 && (
-        <View style={[styles.slashBox, { backgroundColor: p.card, borderColor: p.border }]}>
+        <Glass radius={R.md} style={styles.slashBox} contentStyle={{ paddingVertical: 4 }}>
           {slashMatches.map((m) => (
             <Pressable key={m.cmd} onPress={() => setText(m.cmd + ' ')} style={styles.slashRow}>
-              <Text style={{ color: p.accent, fontFamily: mono, fontSize: 13, fontWeight: '600' }}>{m.cmd}</Text>
-              <Text style={{ color: p.sub, fontSize: 12, flex: 1, textAlign: 'right' }} numberOfLines={1}>
+              <Text style={{ color: p.accent, fontFamily: mono, fontSize: 13, fontWeight: '700' }}>{m.cmd}</Text>
+              <Text style={{ color: p.faint, fontSize: 12, flex: 1, textAlign: 'right' }} numberOfLines={1}>
                 {m.desc}
               </Text>
             </Pressable>
           ))}
-        </View>
+        </Glass>
       )}
 
       {/* composer */}
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-        <View style={[styles.composer, { borderTopColor: p.border, backgroundColor: p.bg2 }]}>
-          <TextInput
-            value={text}
-            onChangeText={setText}
-            placeholder={isRunning ? 'Agent is working…' : 'Message the agent…  / for commands'}
-            placeholderTextColor={p.sub}
-            multiline
-            style={[styles.input, { backgroundColor: p.card, borderColor: p.border, color: p.text }]}
-          />
-          <Pressable
-            onPress={isRunning ? abortRun : send}
-            disabled={!isRunning && !text.trim()}
-            style={[
-              styles.send,
-              {
-                backgroundColor: isRunning ? p.red : text.trim() ? p.accent : p.card,
-                borderColor: isRunning ? p.red : p.border,
-              },
-            ]}
-          >
-            <Text style={{ fontSize: 17, color: isRunning ? '#fff' : text.trim() ? p.accentText : p.sub }}>
-              {isRunning ? '■' : '↑'}
-            </Text>
-          </Pressable>
+        <View style={styles.composerWrap} pointerEvents="box-none">
+          <Glass radius={28} strong glow contentStyle={styles.composer}>
+            <TextInput
+              value={text}
+              onChangeText={setText}
+              placeholder={isRunning ? 'Agent is working…' : 'Message the agent'}
+              placeholderTextColor={p.faint}
+              multiline
+              style={[styles.input, { color: p.text }]}
+            />
+            {isRunning ? (
+              <GradientButton size={40} danger onPress={abortRun}>
+                <Icon name="stop" size={15} color="#fff" />
+              </GradientButton>
+            ) : (
+              <GradientButton size={40} disabled={!text.trim()} onPress={send}>
+                <Icon name="arrow-up" size={17} color="#fff" />
+              </GradientButton>
+            )}
+          </Glass>
         </View>
       </KeyboardAvoidingView>
 
@@ -337,50 +354,57 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
   );
 }
 
-function modeColor(mode: Mode, p: ReturnType<typeof usePalette>): string {
-  if (mode === 'plan') return p.yellow;
-  if (mode === 'auto') return p.red;
-  if (mode === 'readonly') return p.purple;
-  return p.green;
+/** Gradient user bubble. */
+function LinearGradientBubble({ children }: { children: React.ReactNode }) {
+  const p = usePalette();
+  return (
+    <View
+      style={[
+        styles.userBubble,
+        { backgroundColor: p.accent, shadowColor: p.accent, shadowOpacity: 0.35, shadowRadius: 12, shadowOffset: { width: 0, height: 5 }, elevation: 3 },
+      ]}
+    >
+      {children}
+    </View>
+  );
 }
 
 const styles = StyleSheet.create({
-  header: { borderBottomWidth: 1, paddingTop: Platform.OS === 'android' ? 8 : 46, paddingBottom: 8 },
-  headerRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, marginBottom: 8 },
-  back: { flexDirection: 'row', alignItems: 'center', width: 74, gap: 2 },
-  pills: { flexDirection: 'row', gap: 6, paddingHorizontal: 12, flexWrap: 'wrap' },
-  pill: { borderWidth: 1, borderRadius: 14, paddingHorizontal: 9, paddingVertical: 4, maxWidth: 170 },
-  noKey: { margin: 12, marginBottom: 0, borderWidth: 1, borderRadius: radius, padding: 11 },
-  bubbleUser: { alignSelf: 'flex-end', maxWidth: '86%', borderRadius: 16, paddingHorizontal: 14, paddingVertical: 10, marginVertical: 5 },
-  err: { borderWidth: 1, borderRadius: radius, padding: 11, marginVertical: 6 },
-  suggestion: { borderWidth: 1, borderRadius: radius, padding: 13 },
-  runningBar: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 16, paddingVertical: 6 },
-  slashBox: { marginHorizontal: 12, marginBottom: 6, borderRadius: radius, borderWidth: 1, overflow: 'hidden' },
-  slashRow: { flexDirection: 'row', paddingHorizontal: 12, paddingVertical: 9, gap: 10, alignItems: 'center' },
-  composer: {
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderTopWidth: 1,
-  },
-  input: {
-    flex: 1,
-    borderWidth: 1,
-    borderRadius: 20,
-    paddingHorizontal: 14,
-    paddingTop: 11,
-    paddingBottom: 11,
-    fontSize: 15,
-    maxHeight: 130,
-  },
-  send: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
+  headerWrap: { paddingHorizontal: 12, paddingTop: Platform.OS === 'android' ? 10 : 52 },
+  header: { paddingHorizontal: 12, paddingVertical: 10, gap: 9 },
+  headerTop: { flexDirection: 'row', alignItems: 'center' },
+  backBtn: { flexDirection: 'row', alignItems: 'center', width: 96, gap: 1 },
+  pillRow: { flexDirection: 'row', gap: 6, flexWrap: 'wrap', alignItems: 'center' },
+  noKeyWrap: { paddingHorizontal: 14, marginTop: 10 },
+  noKey: { flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 12, paddingVertical: 10 },
+  userWrap: { alignItems: 'flex-end', marginVertical: 5 },
+  userBubble: { maxWidth: '86%', borderRadius: 18, paddingHorizontal: 14, paddingVertical: 10 },
+  userText: { color: '#fff', fontSize: 14.5, lineHeight: 20.5 },
+  metaRow: { flexDirection: 'row', gap: 6, marginTop: 6, flexWrap: 'wrap' },
+  noteWrap: { flexDirection: 'row', alignItems: 'center', gap: 7, marginVertical: 7, paddingHorizontal: 18 },
+  errContent: { flexDirection: 'row', gap: 9, paddingHorizontal: 12, paddingVertical: 11, alignItems: 'flex-start' },
+  emptyIcon: {
+    width: 62,
+    height: 62,
+    borderRadius: 31,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
+    alignSelf: 'center',
   },
+  suggestion: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: R.md,
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+  },
+  runningBar: { flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 18, paddingVertical: 5 },
+  slashBox: { marginHorizontal: 14, marginBottom: 6 },
+  slashRow: { flexDirection: 'row', paddingHorizontal: 13, paddingVertical: 9, gap: 10, alignItems: 'center' },
+  composerWrap: { paddingHorizontal: 12, paddingBottom: 12, paddingTop: 4 },
+  composer: { flexDirection: 'row', alignItems: 'flex-end', gap: 9, paddingLeft: 16, paddingRight: 7, paddingVertical: 7 },
+  input: { flex: 1, fontSize: 15, maxHeight: 120, paddingTop: 10, paddingBottom: 10, lineHeight: 20 },
 });

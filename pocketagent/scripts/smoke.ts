@@ -5,7 +5,8 @@
  */
 import { runLoop } from '../src/engine/agent';
 import { Workspace, lineDiff, normalizePath } from '../src/engine/workspace';
-import { effectiveEffect, toolsForMode, type PermissionState } from '../src/engine/permissions';
+import { effectiveEffect, modeDecision, toolsForMode, type PermissionState } from '../src/engine/permissions';
+import { collectMcpTools, executeMcpTool, mcpInitialize, mcpListTools, type McpServerConfig } from '../src/engine/mcp';
 import { TOOLS, executeTool, type ToolCtx } from '../src/engine/tools';
 import { buildSystemPrompt } from '../src/engine/prompt';
 import { allSkills } from '../src/engine/skills';
@@ -17,10 +18,10 @@ let failed = 0;
 function assert(cond: boolean, label: string) {
   if (cond) {
     passed++;
-    console.log(`  ✅ ${label}`);
+    console.log(`  [ok] ${label}`);
   } else {
     failed++;
-    console.log(`  ❌ ${label}`);
+    console.log(`  [x]  ${label}`);
   }
 }
 
@@ -327,5 +328,96 @@ console.log('\n[7] Transcript builder');
   assert(msgs[3].role === 'assistant' && (msgs[3] as any).content === 'answer', 'final assistant text');
 }
 
-console.log(`\n${failed === 0 ? '🎉 ALL PASSED' : '💥 FAILURES'} — ${passed} passed, ${failed} failed`);
+// ---------- 8. MCP client (mocked streamable-HTTP server) ----------
+console.log('\n[8] MCP client');
+{
+  const origFetch = (globalThis as any).fetch;
+  const seen: { method: string; sid: string | null }[] = [];
+  const jsonRes = (obj: any, sid: string | null = null, ct = 'application/json') => ({
+    status: 200,
+    headers: {
+      get: (h: string) => {
+        const k = h.toLowerCase();
+        if (k === 'content-type') return ct;
+        if (k === 'mcp-session-id') return sid;
+        return null;
+      },
+    },
+    text: async () => JSON.stringify(obj),
+  });
+
+  (globalThis as any).fetch = async (_url: string, init: any) => {
+    const body = JSON.parse(init.body);
+    const sid: string | null = init.headers?.['Mcp-Session-Id'] ?? null;
+    seen.push({ method: body.method, sid });
+    if (body.method === 'initialize') {
+      return jsonRes(
+        {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'MockMCP', version: '9.9.0' } },
+        },
+        'sess-42',
+      );
+    }
+    if (body.method === 'notifications/initialized') return { status: 202, headers: { get: () => null }, text: async () => '' };
+    if (body.method === 'tools/list') {
+      const payload = {
+        jsonrpc: '2.0',
+        id: body.id,
+        result: {
+          tools: [
+            {
+              name: 'search_docs',
+              description: 'search the docs',
+              inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+            },
+          ],
+        },
+      };
+      return {
+        status: 200,
+        headers: { get: (h: string) => (h.toLowerCase() === 'content-type' ? 'text/event-stream' : null) },
+        text: async () => `event: message\ndata: ${JSON.stringify(payload)}\n\n`,
+      };
+    }
+    if (body.method === 'tools/call') {
+      return jsonRes({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'MCP_RESULT_OK' }] } });
+    }
+    throw new Error('unexpected JSON-RPC method: ' + body.method);
+  };
+
+  const srv: McpServerConfig = { id: 'm1', name: 'mock', url: 'https://example.test/mcp', enabled: true };
+
+  const init = await mcpInitialize(srv);
+  assert(init.ok && (init.info ?? '').includes('MockMCP'), `initialize handshake (${init.info ?? init.error})`);
+
+  const listed = await mcpListTools(srv, true);
+  assert(listed.ok && listed.tools.length === 1, 'tools/list parsed from SSE body');
+  assert(seen.find((s) => s.method === 'tools/list')?.sid === 'sess-42', 'Mcp-Session-Id sent on follow-up call');
+
+  const defs = await collectMcpTools([srv]);
+  assert(defs.length === 1 && defs[0].name === 'mcp__m1__search_docs', 'tool surfaced as mcp__m1__search_docs');
+  assert(Array.isArray(defs[0].parameters.required) && defs[0].parameters.required[0] === 'q', 'inputSchema normalized');
+
+  const call = await executeMcpTool([srv], 'mcp__m1__search_docs', { q: 'x' });
+  assert(call.includes('MCP_RESULT_OK'), 'tools/call returns tool output');
+
+  const missing = await executeMcpTool([], 'mcp__ghost__t', {});
+  assert(missing.includes('not configured'), 'unknown server → clear error, no crash');
+
+  assert(modeDecision('build', 'mcp__m1__search_docs') === 'ask', 'MCP asks for permission in build');
+  assert(modeDecision('auto', 'mcp__m1__search_docs') === 'allow', 'MCP auto-allowed in auto mode');
+  assert(modeDecision('plan', 'mcp__m1__search_docs') === 'deny', 'MCP denied in plan mode');
+  const planTools = toolsForMode([...TOOLS, ...defs], 'plan');
+  assert(!planTools.some((t) => t.name.startsWith('mcp__')), 'plan mode hides MCP tools');
+  const roTools = toolsForMode([...TOOLS, ...defs], 'readonly');
+  assert(!roTools.some((t) => t.name.startsWith('mcp__')), 'readonly mode hides MCP tools');
+  const buildTools = toolsForMode([...TOOLS, ...defs], 'build');
+  assert(buildTools.some((t) => t.name === 'mcp__m1__search_docs'), 'build mode includes MCP tools');
+
+  (globalThis as any).fetch = origFetch;
+}
+
+console.log(`\n${failed === 0 ? 'ALL PASSED' : 'FAILURES'} — ${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
