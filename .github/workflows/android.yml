@@ -5,6 +5,9 @@ on:
     branches: ["arena/be259a20-alternativecodex"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build release APK
@@ -28,7 +31,7 @@ jobs:
         run: npm ci
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -49,3 +52,22 @@ jobs:
           name: PocketAgent-Android
           path: pocketagent/PocketAgent-v2.0.0.apk
           if-no-files-found: error
+
+      # Publish so the APK is reachable two ways:
+      #  - GitHub Release asset (direct phone download link)
+      #  - apk-latest branch (raw file, cloneable through github.com)
+      - name: Publish APK (release + apk-latest branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create android-v2.0.0 PocketAgent-v2.0.0.apk \
+            --title "PocketAgent v2.0.0 (Android)" \
+            --notes "Standalone OpenRouter agent with liquid-glass UI and MCP support. Sideload install: download on your phone and open the APK." \
+            || gh release upload android-v2.0.0 PocketAgent-v2.0.0.apk --clobber
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan apk-latest
+          git reset
+          git add PocketAgent-v2.0.0.apk
+          git commit -m "PocketAgent v2.0.0 APK" || true
+          git push --force origin HEAD:apk-latest || echo "apk-latest push skipped"
