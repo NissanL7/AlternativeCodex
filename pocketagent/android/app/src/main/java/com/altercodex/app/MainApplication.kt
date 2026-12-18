@@ -1,4 +1,4 @@
-package com.pocketagent.app
+package com.altercodex.app
 
 import android.app.Application
 import android.content.res.Configuration

@@ -13,7 +13,7 @@ npx expo start --web --port 8081
 
 ## Build the Android APK
 
-The native `android/` project is committed (`com.pocketagent.app`, v2.0.0,
+The native `android/` project is committed (`com.altercodex.app`, v2.0.0,
 release signed with the debug keystore — fine for sideloading).
 
 **Option A — GitHub Actions (recommended):**

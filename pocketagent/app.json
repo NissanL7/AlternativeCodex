@@ -15,7 +15,7 @@
       "supportsTablet": true
     },
     "android": {
-      "package": "com.pocketagent.app",
+      "package": "com.altercodex.app",
       "versionCode": 1,
       "adaptiveIcon": {
         "backgroundColor": "#070b14",

@@ -87,9 +87,9 @@ android {
     buildToolsVersion rootProject.ext.buildToolsVersion
     compileSdk rootProject.ext.compileSdkVersion
 
-    namespace 'com.pocketagent.app'
+    namespace 'com.altercodex.app'
     defaultConfig {
-        applicationId 'com.pocketagent.app'
+        applicationId 'com.altercodex.app'
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
