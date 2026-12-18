@@ -4,7 +4,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Alert, FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { StorageAccessFramework } from 'expo-file-system/legacy';
+import * as Sharing from 'expo-sharing';
+import * as FS from 'expo-file-system/legacy';
 import { shortModel } from '../../engine/types';
 import { Workspace } from '../../engine/workspace';
 import { createSession } from '../../store/runner';
@@ -68,54 +69,93 @@ export default function SessionsScreen({ onOpen }: { onOpen(id: string): void })
     setStorageMsg(`Saved ${name}`);
   };
 
+  // write to the cache + open the system share sheet (Save to Files / Downloads /
+  // Drive…) — used whenever the direct folder picker is unavailable or refused.
+  const shareFallback = async (fileName: string, content: string, mime: string) => {
+    const base = FS.cacheDirectory ?? FS.documentDirectory;
+    if (!base) throw new Error('No storage available on this device.');
+    const uri = base + fileName;
+    await FS.writeAsStringAsync(uri, content);
+    const available = await Sharing.isAvailableAsync();
+    if (!available) throw new Error('Sharing is not available on this device.');
+    await Sharing.shareAsync(uri, {
+      dialogTitle: `Save ${fileName}`,
+      mimeType: mime,
+      UTI: 'public.plain-text',
+    });
+    setStorageMsg(`Share sheet opened for ${fileName} — choose Download or Save to Files.`);
+  };
+
+  const mimeFor = (name: string): string =>
+    name.endsWith('.json') ? 'application/json' : name.endsWith('.png') ? 'image/png' : 'text/plain';
+
   const downloadFile = async (name: string, content: string) => {
+    const safe = name.replace(/[\\/]/g, '_');
+    const mime = mimeFor(safe);
+    // 1) direct save into a folder the user picks (Storage Access Framework)
     try {
-      const perm = await StorageAccessFramework.requestDirectoryPermissionsAsync();
-      if (!perm.granted) {
-        setStorageMsg('Storage permission denied — allow folder access to save files.');
-        return;
+      const SAF = FS.StorageAccessFramework;
+      const perm = await SAF.requestDirectoryPermissionsAsync();
+      if (perm.granted) {
+        let uri = await SAF.createFileAsync(perm.directoryUri, safe, mime).catch(() => null);
+        if (!uri) {
+          // some providers reject names with dots — retry without them
+          uri = await SAF.createFileAsync(perm.directoryUri, safe.replace(/\./g, '_'), mime).catch(() => null);
+        }
+        if (uri) {
+          await SAF.writeAsStringAsync(uri, content);
+          setStorageMsg(`Saved ${safe} to the folder you picked.`);
+          Alert.alert('Downloaded', `${safe} was saved to the folder you selected.`);
+          return;
+        }
+      } else {
+        setStorageMsg('Folder access denied — trying the share sheet instead…');
       }
-      const safe = name.replace(/[\\/]/g, '_');
-      let uri = await StorageAccessFramework.createFileAsync(perm.directoryUri, safe, 'text/plain').catch(() => null);
-      if (!uri) {
-        uri = await StorageAccessFramework.createFileAsync(
-          perm.directoryUri,
-          safe.replace(/[.]/g, '_'),
-          'text/plain',
-        );
-      }
-      if (!uri) {
-        setStorageMsg('Could not create the file in that folder.');
-        return;
-      }
-      await StorageAccessFramework.writeAsStringAsync(uri, content);
-      setStorageMsg(`Saved ${safe} to the folder you picked`);
     } catch (e: any) {
-      setStorageMsg(e?.message ?? String(e));
+      setStorageMsg(`Direct save failed (${e?.message ?? e}) — trying the share sheet…`);
+    }
+    // 2) fallback: share sheet
+    try {
+      await shareFallback(safe, content, mime);
+    } catch (e: any) {
+      const msg = e?.message ?? String(e);
+      setStorageMsg(`Download failed: ${msg}`);
+      Alert.alert('Download failed', msg);
     }
   };
 
   const downloadAll = async () => {
     if (!storageProject || !storageSession) return;
+    const base = `alter-session-${storageSession.title.replace(/[^\w.-]+/g, '-').slice(0, 40) || 'files'}`;
+    const json = JSON.stringify(storageProject.ws.files, null, 2);
+    // 1) direct folder save
     try {
-      const perm = await StorageAccessFramework.requestDirectoryPermissionsAsync();
-      if (!perm.granted) {
-        setStorageMsg('Storage permission denied — allow folder access to save files.');
-        return;
+      const SAF = FS.StorageAccessFramework;
+      const perm = await SAF.requestDirectoryPermissionsAsync();
+      if (perm.granted) {
+        let uri = await SAF.createFileAsync(perm.directoryUri, `${base}.json`, 'application/json').catch(() => null);
+        if (!uri) {
+          uri = await SAF.createFileAsync(perm.directoryUri, `${base}-backup`, 'application/json').catch(() => null);
+        }
+        if (uri) {
+          await SAF.writeAsStringAsync(uri, json);
+          setStorageMsg(`Saved ${base}.json (${storageFiles.length} files).`);
+          Alert.alert('Downloaded', `${base}.json (${storageFiles.length} files) was saved to the folder you selected.`);
+          return;
+        }
+      } else {
+        setStorageMsg('Folder access denied — trying the share sheet instead…');
       }
-      const base = `alter-session-${storageSession.title.replace(/[^\w.-]+/g, '-').slice(0, 40) || 'files'}`;
-      let uri = await StorageAccessFramework.createFileAsync(perm.directoryUri, `${base}.json`, 'application/json').catch(() => null);
-      if (!uri) {
-        uri = await StorageAccessFramework.createFileAsync(perm.directoryUri, `${base}-backup`, 'application/json');
-      }
-      if (!uri) {
-        setStorageMsg('Could not create the file in that folder.');
-        return;
-      }
-      await StorageAccessFramework.writeAsStringAsync(uri, JSON.stringify(storageProject.ws.files, null, 2));
-      setStorageMsg(`Saved ${base}.json (${storageFiles.length} files)`);
     } catch (e: any) {
-      setStorageMsg(e?.message ?? String(e));
+      setStorageMsg(`Direct save failed (${e?.message ?? e}) — trying the share sheet…`);
+    }
+    // 2) fallback: share sheet
+    try {
+      await shareFallback(`${base}.json`, json, 'application/json');
+    } catch (e: any) {
+      const msg = e?.message ?? String(e);
+      setStorageMsg(`Download failed: ${msg}`);
+      Alert.alert('Download failed', msg);
     }
   };
 

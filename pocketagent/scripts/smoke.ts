@@ -631,6 +631,7 @@ console.log('\n[12] MCP OAuth (Claude-style auto sign-in)');
       }
       if (u === 'https://as.example/register') {
         assert(body.token_endpoint_auth_method === 'none', 'DCR registers a public client');
+        assert(body.application_type === 'native', 'DCR declares application_type native');
         assert(
           Array.isArray(body.redirect_uris) && body.redirect_uris[0] === 'altercodex://oauth/callback',
           'DCR redirect is altercodex://oauth/callback',
@@ -677,10 +678,11 @@ console.log('\n[12] MCP OAuth (Claude-style auto sign-in)');
 
     // -- authorize URL + PKCE exchange --
     const { verifier, challenge } = pkcePair();
-    const authUrl = buildAuthorizeUrl(disc.meta!, 'cli-123', challenge, 'st-1');
+    const authUrl = buildAuthorizeUrl(disc.meta!, 'cli-123', challenge, 'st-1', { resource: 'https://mcp.example/mcp' });
     assert(authUrl.startsWith('https://as.example/authorize?'), 'authorize URL points at AS');
     assert(authUrl.includes('code_challenge=' + encodeURIComponent(challenge)), 'authorize URL carries S256 challenge');
     assert(authUrl.includes('redirect_uri=' + encodeURIComponent('altercodex://oauth/callback')), 'authorize URL redirect is the deep link');
+    assert(authUrl.includes('resource=' + encodeURIComponent('https://mcp.example/mcp')), 'authorize URL carries RFC 8707 resource');
 
     (globalThis as any).fetch = async (url: any, init?: any) => {
       const u = String(url);
@@ -688,11 +690,12 @@ console.log('\n[12] MCP OAuth (Claude-style auto sign-in)');
       if (u === 'https://as.example/token') {
         assert(body?.get('grant_type') === 'authorization_code', 'exchange uses authorization_code grant');
         assert(body?.get('code_verifier') === verifier, 'exchange sends the PKCE verifier');
+        assert(body?.get('resource') === 'https://mcp.example/mcp', 'token exchange carries the resource indicator');
         return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ access_token: 'at-2', refresh_token: 'rt-2', expires_in: 1800 }) };
       }
       return { ok: false, status: 404, headers: { get: () => null }, json: async () => ({}) };
     };
-    const ex = await exchangeCode(disc.meta!, 'cli-123', 'code-1', verifier);
+    const ex = await exchangeCode(disc.meta!, 'cli-123', 'code-1', verifier, 'https://mcp.example/mcp');
     assert(ex.ok && (ex as any).token === 'at-2' && (ex as any).refreshToken === 'rt-2', 'exchangeCode returns tokens');
   } finally {
     (globalThis as any).fetch = origFetch;

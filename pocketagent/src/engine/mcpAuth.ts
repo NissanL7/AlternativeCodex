@@ -207,26 +207,54 @@ export async function discoverAuth(serverUrl: string, wwwAuth?: string | null): 
 
 // ---------- dynamic client registration ----------
 
-export async function registerClient(meta: AsMetadata, scopes?: string): Promise<{ ok: boolean; clientId?: string; error?: string }> {
+export interface RegResult {
+  ok: boolean;
+  clientId?: string;
+  error?: string;
+  status?: number;
+  code?: string;
+}
+
+async function postRegistration(endpoint: string, body: Record<string, unknown>): Promise<RegResult> {
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const j = await res.json().catch(() => null);
+  if (!res.ok || !j?.client_id) {
+    return {
+      ok: false,
+      status: res.status,
+      code: j?.error,
+      error: j?.error_description ?? j?.error ?? `Registration failed (HTTP ${res.status}).`,
+    };
+  }
+  return { ok: true, clientId: j.client_id };
+}
+
+export async function registerClient(meta: AsMetadata, scopes?: string): Promise<RegResult> {
   if (!meta.registration_endpoint) return { ok: false, error: 'Server requires sign-in but offers no automatic registration.' };
   try {
-    const res = await fetch(meta.registration_endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({
-        client_name: CLIENT_NAME,
-        redirect_uris: [REDIRECT_URI],
-        grant_types: ['authorization_code', 'refresh_token'],
-        response_types: ['code'],
-        token_endpoint_auth_method: 'none',
-        ...(scopes ? { scope: scopes } : {}),
-      }),
+    // full body first (application_type: native — required by the MCP spec for mobile clients)
+    let r = await postRegistration(meta.registration_endpoint, {
+      client_name: CLIENT_NAME,
+      redirect_uris: [REDIRECT_URI],
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+      application_type: 'native',
+      ...(scopes ? { scope: scopes } : {}),
     });
-    const j = await res.json().catch(() => null);
-    if (!res.ok || !j?.client_id) {
-      return { ok: false, error: j?.error_description ?? j?.error ?? `Registration failed (HTTP ${res.status}).` };
-    }
-    return { ok: true, clientId: j.client_id };
+    if (r.ok) return r;
+    // some servers reject extra metadata — retry with the minimal RFC 7591 set
+    r = await postRegistration(meta.registration_endpoint, {
+      client_name: CLIENT_NAME,
+      redirect_uris: [REDIRECT_URI],
+      token_endpoint_auth_method: 'none',
+      application_type: 'native',
+    });
+    return r;
   } catch (e: any) {
     return { ok: false, error: e?.message ?? String(e) };
   }
@@ -234,7 +262,13 @@ export async function registerClient(meta: AsMetadata, scopes?: string): Promise
 
 // ---------- authorization code + PKCE ----------
 
-export function buildAuthorizeUrl(meta: AsMetadata, clientId: string, challenge: string, state: string, scope?: string): string {
+export function buildAuthorizeUrl(
+  meta: AsMetadata,
+  clientId: string,
+  challenge: string,
+  state: string,
+  opts?: { scope?: string; resource?: string },
+): string {
   const url = new URL(meta.authorization_endpoint!);
   url.searchParams.set('response_type', 'code');
   url.searchParams.set('client_id', clientId);
@@ -242,7 +276,9 @@ export function buildAuthorizeUrl(meta: AsMetadata, clientId: string, challenge:
   url.searchParams.set('code_challenge', challenge);
   url.searchParams.set('code_challenge_method', 'S256');
   url.searchParams.set('state', state);
-  if (scope) url.searchParams.set('scope', scope);
+  if (opts?.scope) url.searchParams.set('scope', opts.scope);
+  // RFC 8707 resource indicator — required by the MCP authorization spec
+  if (opts?.resource) url.searchParams.set('resource', opts.resource);
   return url.toString();
 }
 
@@ -251,18 +287,21 @@ export async function exchangeCode(
   clientId: string,
   code: string,
   verifier: string,
+  resource?: string,
 ): Promise<{ ok: boolean; token?: string; refreshToken?: string; expiresIn?: number; error?: string }> {
   try {
+    const body = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: REDIRECT_URI,
+      client_id: clientId,
+      code_verifier: verifier,
+    });
+    if (resource) body.set('resource', resource);
     const res = await fetch(meta.token_endpoint!, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-      body: new URLSearchParams({
-        grant_type: 'authorization_code',
-        code,
-        redirect_uri: REDIRECT_URI,
-        client_id: clientId,
-        code_verifier: verifier,
-      }).toString(),
+      body: body.toString(),
     });
     const j = await res.json().catch(() => null);
     if (!res.ok || !j?.access_token) {

@@ -55,13 +55,16 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
     verificationUri?: string;
     msg?: string;
     ok?: boolean;
+    needsClientId?: boolean;
   } | null>(null);
+  const [clientIdInput, setClientIdInput] = useState('');
   const authRef = useRef<{
     serverId: string;
     verifier?: string;
     state?: string;
     meta: AsMetadata;
     clientId: string;
+    resource?: string;
   } | null>(null);
   const authTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [dataMsg, setDataMsg] = useState<string | null>(null);
@@ -113,39 +116,51 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
 
   // ---- Claude-style auto sign-in for ANY custom MCP server ----
   const signInFlow = async (srv: McpServerConfig, wwwAuth?: string | null) => {
+    const fail = (msg: string, opts?: { needsClientId?: boolean }) => {
+      setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg, ok: false, needsClientId: opts?.needsClientId });
+      setMcpStatus((m) => ({ ...m, [srv.id]: { busy: false, msg: 'sign-in required', ok: false } }));
+    };
     setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: 'Discovering sign-in…' });
+    setMcpStatus((m) => ({ ...m, [srv.id]: { busy: false, msg: 'sign-in required…', ok: false } }));
+
     const disc = await discoverAuth(srv.url, wwwAuth);
     if (!disc.ok || !disc.meta) {
-      setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: disc.error ?? 'Sign-in discovery failed.', ok: false });
+      fail(disc.error ?? 'Sign-in discovery failed.');
       return;
     }
     const meta = disc.meta;
 
-    // register a public client automatically (no id/secret entered by user)
-    let clientId: string | undefined;
-    if (meta.registration_endpoint) {
+    // 1) a client id the user already stored → straight to the browser/device flow
+    let clientId: string | undefined = srv.oauthClientId?.trim() || undefined;
+    let regError: string | undefined;
+    let regStatus: number | undefined;
+
+    // 2) dynamic registration — the zero-entry path (Claude-style)
+    if (!clientId && meta.registration_endpoint) {
       const reg = await registerClient(meta);
       if (reg.ok) clientId = reg.clientId;
-      else if (!meta.device_authorization_endpoint && !meta.authorization_endpoint) {
-        setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: reg.error, ok: false });
-        return;
+      else {
+        regError = reg.error;
+        regStatus = reg.status;
       }
+    } else if (!clientId && !meta.registration_endpoint) {
+      regError = 'Server offers no automatic registration.';
     }
 
-    // 1) device flow preferred — a code on screen, sign in on any browser
-    if (meta.device_authorization_endpoint && clientId) {
+    // 3) device flow preferred — a code on screen, sign in on any browser
+    if (clientId && meta.device_authorization_endpoint) {
       const start = await deviceStart(meta, clientId);
       if (!start.ok || !start.data) {
-        setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: start.error ?? 'Could not start sign-in.', ok: false });
+        fail(start.error ?? 'Could not start sign-in.');
         return;
       }
       const session = start.data;
-      authRef.current = { serverId: srv.id, meta, clientId };
-      setAuth({ serverId: srv.id, serverName: srv.name, phase: 'device', userCode: session.user_code, verificationUri: session.verification_uri, msg: `Waiting for approval…` });
+      authRef.current = { serverId: srv.id, meta, clientId, resource: srv.url };
+      setAuth({ serverId: srv.id, serverName: srv.name, phase: 'device', userCode: session.user_code, verificationUri: session.verification_uri, msg: 'Waiting for approval…' });
       let intervalMs = session.interval * 1000;
       const tick = async () => {
         if (Date.now() > session.expiresAt) {
-          setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: 'Sign-in code expired — tap the server again.', ok: false });
+          fail('Sign-in code expired — tap the server again.');
           authRef.current = null;
           return;
         }
@@ -163,35 +178,64 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
           await attachToken(srv.id, r.token, { refreshToken: r.refreshToken, expiresIn: r.expiresIn, tokenEndpoint: meta.token_endpoint, clientId });
           return;
         }
-        setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: r.error, ok: false });
+        fail(r.error);
         authRef.current = null;
       };
       authTimer.current = setTimeout(tick, intervalMs);
       return;
     }
 
-    // 2) authorization code + PKCE — opens the browser directly
-    if (meta.authorization_endpoint && clientId) {
+    // 4) authorization code + PKCE — opens the browser directly
+    if (clientId && meta.authorization_endpoint) {
       const { verifier, challenge } = pkcePair();
       const state = randomString(16);
-      authRef.current = { serverId: srv.id, verifier, state, meta, clientId };
-      const url = buildAuthorizeUrl(meta, clientId, challenge, state);
+      authRef.current = { serverId: srv.id, verifier, state, meta, clientId, resource: srv.url };
+      const url = buildAuthorizeUrl(meta, clientId, challenge, state, { resource: srv.url });
       setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: 'Complete sign-in in your browser…' });
+      setMcpStatus((m) => ({ ...m, [srv.id]: { busy: false, msg: 'waiting for browser sign-in…', ok: false } }));
       try {
         await Linking.openURL(url);
       } catch {
-        setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: 'Could not open the browser.', ok: false });
+        fail('Could not open the browser.');
       }
       return;
     }
 
-    setAuth({
-      serverId: srv.id,
-      serverName: srv.name,
-      phase: 'code',
-      msg: 'This server needs sign-in but does not offer automatic login (no registration/device flow). Paste an Authorization header below instead.',
-      ok: false,
-    });
+    // 5) server refused automatic registration (e.g. Dropbox only trusts known
+    //    clients like Claude/Cursor) → ask for its public client id, once.
+    if (meta.authorization_endpoint) {
+      const detail = regError
+        ? regStatus === 403 || (regError ?? '').includes('registration_not_supported')
+          ? 'This server refused automatic registration (it only trusts known MCP clients like Claude or Cursor).'
+          : `Registration failed: ${regError}`
+        : 'This server needs sign-in but offers no automatic registration or device flow.';
+      setClientIdInput(srv.oauthClientId ?? '');
+      setAuth({
+        serverId: srv.id,
+        serverName: srv.name,
+        phase: 'code',
+        needsClientId: true,
+        msg: `${detail} Paste this server's OAuth client id (a public app key — never a secret) to open the sign-in window.`,
+        ok: false,
+      });
+      setMcpStatus((m) => ({ ...m, [srv.id]: { busy: false, msg: 'sign-in needs a client id', ok: false } }));
+      return;
+    }
+
+    fail(regError ?? 'This server needs sign-in but does not offer automatic login.');
+  };
+
+  // user pasted a public client id for a server that refuses DCR → save + resume
+  const continueWithClientId = async () => {
+    const cid = clientIdInput.trim();
+    const srvId = auth?.serverId;
+    if (!cid || !srvId) return;
+    const st = useSettings.getState();
+    const servers = st.mcpServers.map((x) => (x.id === srvId ? { ...x, oauthClientId: cid } : x));
+    st.set({ mcpServers: servers });
+    const srv = servers.find((x) => x.id === srvId)!;
+    setAuth({ serverId: srvId, serverName: srv.name, phase: 'code', msg: 'Continuing sign-in…' });
+    await signInFlow(srv);
   };
 
   // catch altercodex://oauth/callback (PKCE redirect)
@@ -215,7 +259,7 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
         return;
       }
       setAuth({ serverId: pending.serverId, serverName: '', phase: 'code', msg: 'Completing sign-in…' });
-      const ex = await exchangeCode(pending.meta, pending.clientId, code, pending.verifier);
+      const ex = await exchangeCode(pending.meta, pending.clientId, code, pending.verifier, pending.resource);
       if (!ex.ok || !ex.token) {
         setAuth({ serverId: pending.serverId, serverName: '', phase: 'code', msg: ex.error ?? 'Token exchange failed.', ok: false });
         authRef.current = null;
@@ -557,9 +601,48 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
                   </>
                 )}
                 {auth.msg && (
-                  <Text style={{ color: auth.ok ? p.green : p.red, fontSize: 12, marginTop: 7 }} numberOfLines={4}>
+                  <Text style={{ color: auth.ok ? p.green : p.red, fontSize: 12, marginTop: 7, lineHeight: 17 }} numberOfLines={6}>
                     {auth.msg}
                   </Text>
+                )}
+                {auth.needsClientId && (
+                  <>
+                    <TextInput
+                      value={clientIdInput}
+                      onChangeText={setClientIdInput}
+                      placeholder="client id / app key (public)"
+                      placeholderTextColor={p.faint}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      style={[styles.clientIdInput, { borderColor: p.glassBorder, color: p.text }]}
+                    />
+                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                      <Pressable
+                        onPress={continueWithClientId}
+                        disabled={!clientIdInput.trim()}
+                        style={({ pressed }) => [
+                          styles.smallBtn,
+                          {
+                            borderColor: p.glassBorder,
+                            backgroundColor: p.accent,
+                            opacity: !clientIdInput.trim() ? 0.5 : pressed ? 0.85 : 1,
+                          },
+                        ]}
+                      >
+                        <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700' }}>Open sign-in window</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => {
+                          if (authTimer.current) clearTimeout(authTimer.current);
+                          authRef.current = null;
+                          setAuth(null);
+                        }}
+                        style={[styles.smallBtn, { borderColor: p.glassBorder }]}
+                      >
+                        <Text style={{ color: p.sub, fontSize: 12, fontWeight: '700' }}>Cancel</Text>
+                      </Pressable>
+                    </View>
+                  </>
                 )}
               </View>
             )}
@@ -811,6 +894,15 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     paddingHorizontal: 12,
     paddingVertical: 8,
+  },
+  clientIdInput: {
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    fontSize: 13,
+    fontFamily: mono,
+    marginTop: 9,
   },
   codeBox: {
     borderWidth: 1.5,

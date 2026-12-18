@@ -122,3 +122,56 @@ Bundle markers confirmed: `altercodex://oauth/callback`,
   401 path already refreshes once).
 - Storage screen inside the Chat menu (reachable from Sessions card menu now).
 - Server-side token revocation / sign-out button.
+
+## 6. Field fixes (after first v4 build)
+
+Reported from device: (a) no sign-in window for `https://mcp.dropbox.com/mcp`,
+(b) session-storage downloads did nothing.
+
+### (a) Sign-in window — Dropbox case
+
+Discovery worked; the failure was one layer deeper. Dropbox publishes
+`registration_endpoint` (www.dropbox.com) but **enforces an allowlist**:
+dynamic registration returns `403 registration_not_supported` unless the
+client is Claude Code / Claude Web / ChatGPT Codex / ChatGPT Web / Cursor
+(Dropbox Help, "connect Dropbox MCP server"). Our DCR got refused, so no
+`client_id` existed, so the browser flow could not start — the old fallback
+message ("no registration/device flow") was wrong and the status stayed
+stuck on "connecting…".
+
+Fixes:
+
+1. DCR now sends `application_type: native` (MCP spec) and retries with the
+   minimal RFC 7591 body before giving up; the real error (status + code)
+   is surfaced instead of a generic message.
+2. `mcpStatus` leaves "connecting…" the moment sign-in starts
+   (`sign-in required…`), so the button returns to "Test".
+3. **RFC 8707 `resource` indicator** added to the authorize URL and token
+   exchange (required by the MCP authorization spec — some servers reject
+   requests without it).
+4. When the server refuses automatic registration but has an authorization
+   endpoint, the card now explains exactly why and offers a one-time
+   **public client id** input ("Open sign-in window") — for Dropbox that is
+   the app key from dropbox.com/developers (public, not a secret; PKCE means
+   no app secret is ever entered). It is stored on the server config
+   (`oauthClientId`) and every later connect reuses it — the browser window
+   opens and the user just signs in with their account.
+5. Order of attempts: stored client id → DCR (zero entry) → device flow →
+   PKCE browser → one-time client-id prompt.
+
+Servers with open DCR (Context7 and most hosted MCPs) keep the fully
+zero-entry flow.
+
+### (b) Downloads
+
+- Every outcome is now announced with an `Alert` (saved / denied / error) —
+  nothing happens silently anymore.
+- Direct folder save (SAF) is kept, but any failure or denial falls back to
+  **write-to-cache + system share sheet** (`expo-sharing`, added as a
+  dependency) where the user picks Download / Save to Files / Drive — this
+  path works even when the folder picker is refused.
+- "Download all" uses the same two-step path.
+
+Verification: tsc clean, smoke **107/107**, android+web bundles HTTP 200
+with the new markers (`Open sign-in window`, `registration_not_supported`,
+`Share sheet opened`, `application_type`, `expo-sharing`).

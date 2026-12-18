@@ -18,6 +18,8 @@ export interface McpServerConfig {
   headers?: Record<string, string>;
   /** OAuth material (filled by the auto sign-in flow) */
   clientId?: string;
+  /** user-supplied public client id for servers that refuse automatic registration (e.g. Dropbox app key) */
+  oauthClientId?: string;
   refreshToken?: string;
   tokenEndpoint?: string;
   expiresAt?: number;
