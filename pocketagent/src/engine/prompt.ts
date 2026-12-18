@@ -14,7 +14,7 @@ export function buildSystemPrompt(opts: {
 }): string {
   const lines: string[] = [];
   lines.push(
-    'You are PocketAgent, a coding agent running inside a mobile app. You work directly on a virtual in-app workspace (a flat file map) — there is no operating system shell, no git, and no internet browser.',
+    'You are alter Codex, a coding agent running inside a mobile app. You work directly on a virtual in-app workspace (a flat file map) — there is no operating system shell, no git, and no internet browser.',
   );
   lines.push('');
   lines.push(`Project: "${opts.projectName}"`);

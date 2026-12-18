@@ -424,7 +424,7 @@ async function runSubagent(parent: Session, prompt: string, description: string)
 
   const readOnly = toolsForMode(TOOLS, 'readonly');
   const system =
-    'You are a read-only subagent of PocketAgent working in a virtual mobile workspace. ' +
+    'You are a read-only subagent of alter Codex working in a virtual mobile workspace. ' +
     `Task: ${description}. Explore with list_files/read_file/grep/glob/web_fetch, then return ONLY your final answer as text (max ~1200 words). Do not modify anything.`;
 
   let finalText = '';

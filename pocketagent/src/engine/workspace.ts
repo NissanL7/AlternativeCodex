@@ -234,7 +234,7 @@ export function lineDiff(a: string, b: string, maxLines = 4000): DiffLine[] {
 
 export const DEFAULT_AGENTS_MD = `# AGENTS.md
 
-Project instructions for PocketAgent. This file is injected into every
+Project instructions for alter Codex. This file is injected into every
 session's system prompt — keep it short and concrete.
 
 ## Build & test

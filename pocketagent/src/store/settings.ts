@@ -41,7 +41,7 @@ const defaults: Omit<SettingsState, 'set' | 'reset'> = {
   compactThreshold: 24000,
   nativeWebSearch: false,
   theme: 'dark',
-  attributionTitle: 'PocketAgent',
+  attributionTitle: 'alter Codex',
   keyValidated: false,
   permissionDefaults: {},
   mcpServers: [],

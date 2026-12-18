@@ -44,13 +44,13 @@ jobs:
         run: ./gradlew assembleRelease --console=plain
 
       - name: Rename APK
-        run: cp android/app/build/outputs/apk/release/app-release.apk PocketAgent-v2.0.0.apk
+        run: cp android/app/build/outputs/apk/release/app-release.apk "alter Codex.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PocketAgent-Android
-          path: pocketagent/PocketAgent-v2.0.0.apk
+          name: alter-Codex-Android
+          path: "pocketagent/alter Codex.apk"
           if-no-files-found: error
 
       # Publish so the APK is reachable two ways:
@@ -60,14 +60,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create android-v2.0.0 PocketAgent-v2.0.0.apk \
-            --title "PocketAgent v2.0.0 (Android)" \
+          gh release create android-v2.0.0 "alter Codex.apk" \
+            --title "alter Codex v2.0.0 (Android)" \
             --notes "Standalone OpenRouter agent with liquid-glass UI and MCP support. Sideload install: download on your phone and open the APK." \
-            || gh release upload android-v2.0.0 PocketAgent-v2.0.0.apk --clobber
+            || gh release upload android-v2.0.0 "alter Codex.apk" --clobber
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout --orphan apk-latest
           git reset
-          git add PocketAgent-v2.0.0.apk
-          git commit -m "PocketAgent v2.0.0 APK" || true
+          git add "alter Codex.apk"
+          git commit -m "alter Codex v2.0.0 APK" || true
           git push --force origin HEAD:apk-latest || echo "apk-latest push skipped"

@@ -1,4 +1,4 @@
-# PocketAgent
+# alter Codex
 
 Standalone mobile agent on **OpenRouter** — liquid-glass UI, zero emoji (Ionicons),
 4 permission modes, file workspace with checkpoints, skills, subagents, compaction,
@@ -19,7 +19,7 @@ release signed with the debug keystore — fine for sideloading).
 **Option A — GitHub Actions (recommended):**
 push to `arena/be259a20-alternativecodex` (or *Actions → Android APK → Run workflow*).
 The `Android APK` workflow builds `assembleRelease` and uploads
-`PocketAgent-Android` artifact containing `PocketAgent-v2.0.0.apk`.
+`alter-Codex-Android` artifact containing `alter Codex.apk`.
 > Requires GitHub *Billing & plans* to be healthy on the account (private-repo
 > Actions minutes).
 
@@ -28,7 +28,7 @@ The `Android APK` workflow builds `assembleRelease` and uploads
 ```bash
 cd pocketagent/android
 ./gradlew assembleRelease
-# output: app/build/outputs/apk/release/app-release.apk
+# output: app/build/outputs/apk/release/app-release.apk (rename as you like)
 ```
 
 **Option C — dev build on a device:**

@@ -41,7 +41,7 @@ export default function SessionsScreen({ onOpen }: { onOpen(id: string): void })
       {/* header */}
       <View style={styles.header}>
         <View>
-          <Text style={[styles.kicker, { color: p.faint }]}>POCKETAGENT</Text>
+          <Text style={[styles.kicker, { color: p.faint }]}>ALTER CODEX</Text>
           <Text style={[styles.title, { color: p.text }]}>Sessions</Text>
         </View>
         <IconButton name="add" tone="accent" size={38} iconSize={20} onPress={() => onOpen(createSession())} />

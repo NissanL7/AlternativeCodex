@@ -351,7 +351,7 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
         </Glass>
 
         <Text style={{ color: p.faint, fontSize: 11, textAlign: 'center', marginTop: 6, lineHeight: 16 }}>
-          PocketAgent v2.0.0 · standalone agent · runs on OpenRouter
+          alter Codex v2.0.0 · standalone agent · runs on OpenRouter
         </Text>
       </ScrollView>
     </View>

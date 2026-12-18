@@ -181,7 +181,7 @@ console.log('\n[4] Prompt');
     modelId: 'openai/gpt-4o-mini',
     hasShell: false,
   });
-  assert(prompt.includes('PocketAgent') && prompt.includes('Mode: BUILD'), 'prompt identity + mode');
+  assert(prompt.includes('alter Codex') && prompt.includes('Mode: BUILD'), 'prompt identity + mode');
   assert(prompt.includes('Use tabs.'), 'AGENTS.md injected');
   assert(prompt.includes('my-skill: test thing'), 'skill catalog advertised');
 }

@@ -30,7 +30,7 @@ function newId(): string {
 function seedWS(): WSData {
   const ws = emptyWS();
   ws.files['AGENTS.md'] = DEFAULT_AGENTS_MD;
-  ws.files['README.md'] = `# my-project\n\nCreated in PocketAgent — a standalone mobile coding agent.\n`;
+  ws.files['README.md'] = `# my-project\n\nCreated in alter Codex — a standalone mobile coding agent.\n`;
   ws.files['src/index.js'] = `// Try asking the agent: "write a fibonacci function in src/index.js and verify it with run_js"\nexport function fib(n) {\n  if (n < 2) return n;\n  return fib(n - 1) + fib(n - 2);\n}\n`;
   return ws;
 }

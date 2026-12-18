@@ -115,7 +115,7 @@ export async function mcpInitialize(server: McpServerConfig): Promise<{ ok: bool
       params: {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
-        clientInfo: { name: 'PocketAgent', version: '1.0.0' },
+        clientInfo: { name: 'alter Codex', version: '2.0.0' },
       },
     });
     if (resp.status >= 400) return { ok: false, error: rpcError(resp, 'initialize') };
