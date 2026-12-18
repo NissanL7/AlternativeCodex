@@ -3,6 +3,7 @@
 import { StatusBar } from 'expo-status-bar';
 import React, { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSessions } from './src/store/sessions';
 import { createSession } from './src/store/runner';
 import { useSettings } from './src/store/settings';
@@ -24,8 +25,9 @@ const TABS: { id: Tab; icon: IconName; iconActive: IconName; label: string }[] =
   { id: 'settings', icon: 'settings-outline', iconActive: 'settings', label: 'Settings' },
 ];
 
-export default function App() {
+function AppInner() {
   const p = usePalette();
+  const insets = useSafeAreaInsets();
   const theme = useSettings((s) => s.theme);
   const [tab, setTab] = useState<Tab>('sessions');
   const [chatId, setChatId] = useState<string | null>(null);
@@ -69,7 +71,7 @@ export default function App() {
         </View>
 
         {/* floating glass tab capsule */}
-        <View style={styles.tabWrap} pointerEvents="box-none">
+        <View style={[styles.tabWrap, { paddingBottom: 10 + insets.bottom }]} pointerEvents="box-none">
           <Glass radius={R.xl} strong glow contentStyle={styles.tabBar}>
             {TABS.map((t) => {
               const on = tab === t.id;
@@ -103,7 +105,7 @@ export default function App() {
 
       {/* new-session FAB (sessions tab only, hidden in chat) */}
       {tab === 'sessions' && !chatId && (
-        <View style={styles.fabWrap} pointerEvents="box-none">
+        <View style={[styles.fabWrap, { bottom: 92 + insets.bottom }]} pointerEvents="box-none">
           <GradientButton size={54} onPress={openNewChat}>
             <Icon name="add" size={26} color="#fff" />
           </GradientButton>
@@ -125,9 +127,17 @@ export default function App() {
   );
 }
 
+export default function App() {
+  return (
+    <SafeAreaProvider>
+      <AppInner />
+    </SafeAreaProvider>
+  );
+}
+
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  tabWrap: { position: 'absolute', left: 0, right: 0, bottom: 0, alignItems: 'center', paddingBottom: 14 },
+  tabWrap: { position: 'absolute', left: 0, right: 0, bottom: 0, alignItems: 'center' },
   tabBar: { flexDirection: 'row', paddingHorizontal: 14, paddingVertical: 9, gap: 4 },
   tabItem: { width: 68, alignItems: 'center' },
   tabIcon: {
@@ -138,5 +148,5 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     borderColor: 'transparent',
   },
-  fabWrap: { position: 'absolute', right: 20, bottom: 104 },
+  fabWrap: { position: 'absolute', right: 20 },
 });

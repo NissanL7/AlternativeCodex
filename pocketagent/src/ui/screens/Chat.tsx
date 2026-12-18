@@ -6,6 +6,7 @@ import {
   ActivityIndicator,
   FlatList,
   KeyboardAvoidingView,
+  ScrollView,
   Platform,
   Pressable,
   StyleSheet,
@@ -13,6 +14,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MODE_LABEL, shortModel, type Mode } from '../../engine/types';
 import { abortRun, cycleMode, redoLastChange, runTurn, sendMessage, setSessionMode, undoLastChange } from '../../store/runner';
 import { useSessions, type Item } from '../../store/sessions';
@@ -55,6 +57,7 @@ interface Props {
 
 export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSettings, onNewSession }: Props) {
   const p = usePalette();
+  const insets = useSafeAreaInsets();
   const session = useSessions((s) => s.sessions[sessionId]);
   const apiKey = useSettings((s) => s.apiKey);
   const project = useWorkspace((s) => s.projects[session?.projectId ?? ''] ?? s.projects[s.activeId]);
@@ -225,7 +228,7 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
             </Text>
             <View style={{ width: 96 }} />
           </View>
-          <View style={styles.pillRow}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pillRow}>
             <Pill tone={modeTone[session.mode]} onPress={() => cycleMode(sessionId)}>
               {MODE_LABEL[session.mode]}
               <Icon name="chevron-down" size={11} color={p.sub} />
@@ -253,7 +256,7 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
                 continue
               </Pill>
             )}
-          </View>
+          </ScrollView>
         </Glass>
       </View>
 
@@ -274,6 +277,7 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
         data={items}
         keyExtractor={(i) => i.id}
         renderItem={renderItem}
+        keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 8, paddingBottom: 12, flexGrow: 1 }}
         ListEmptyComponent={
           <View style={{ marginTop: 48, gap: 11, paddingHorizontal: 6 }}>
@@ -326,7 +330,7 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
 
       {/* composer */}
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-        <View style={styles.composerWrap} pointerEvents="box-none">
+        <View style={[styles.composerWrap, { paddingBottom: Math.max(12, insets.bottom + 10) }]} pointerEvents="box-none">
           <Glass radius={28} strong glow contentStyle={styles.composer}>
             <TextInput
               value={text}
@@ -374,7 +378,7 @@ const styles = StyleSheet.create({
   header: { paddingHorizontal: 12, paddingVertical: 10, gap: 9 },
   headerTop: { flexDirection: 'row', alignItems: 'center' },
   backBtn: { flexDirection: 'row', alignItems: 'center', width: 96, gap: 1 },
-  pillRow: { flexDirection: 'row', gap: 6, flexWrap: 'wrap', alignItems: 'center' },
+  pillRow: { flexDirection: 'row', gap: 6, alignItems: 'center', paddingRight: 4 },
   noKeyWrap: { paddingHorizontal: 14, marginTop: 10 },
   noKey: { flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 12, paddingVertical: 10 },
   userWrap: { alignItems: 'flex-end', marginVertical: 5 },
@@ -404,7 +408,7 @@ const styles = StyleSheet.create({
   runningBar: { flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 18, paddingVertical: 5 },
   slashBox: { marginHorizontal: 14, marginBottom: 6 },
   slashRow: { flexDirection: 'row', paddingHorizontal: 13, paddingVertical: 9, gap: 10, alignItems: 'center' },
-  composerWrap: { paddingHorizontal: 12, paddingBottom: 12, paddingTop: 4 },
+  composerWrap: { paddingHorizontal: 12, paddingTop: 4 },
   composer: { flexDirection: 'row', alignItems: 'flex-end', gap: 9, paddingLeft: 16, paddingRight: 7, paddingVertical: 7 },
   input: { flex: 1, fontSize: 15, maxHeight: 120, paddingTop: 10, paddingBottom: 10, lineHeight: 20 },
 });

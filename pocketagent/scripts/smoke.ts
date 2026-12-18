@@ -11,6 +11,8 @@ import { TOOLS, executeTool, type ToolCtx } from '../src/engine/tools';
 import { buildSystemPrompt } from '../src/engine/prompt';
 import { allSkills } from '../src/engine/skills';
 import { buildTranscript } from '../src/store/sessions';
+import { streamChat } from '../src/engine/orouter';
+import { pollGitHubDeviceFlow, startGitHubDeviceFlow } from '../src/engine/oauth';
 import type { Msg } from '../src/engine/types';
 
 let passed = 0;
@@ -26,7 +28,7 @@ function assert(cond: boolean, label: string) {
 }
 
 // ---------- fake XHR ----------
-type Script = { body: any }[];
+type Script = { body?: any; status?: number; message?: string; raw?: string }[];
 let scripts: Script[] = [];
 
 class FakeXHR {
@@ -42,6 +44,7 @@ class FakeXHR {
   ontimeout: (() => void) | null = null;
   private url = '';
   private sent: any = null;
+  static sentBodies: any[] = [];
 
   open(_m: string, url: string) {
     this.url = url;
@@ -52,8 +55,18 @@ class FakeXHR {
   }
   send(body: string) {
     this.sent = JSON.parse(body);
-    const script = scripts.shift();
+    FakeXHR.sentBodies.push(this.sent);
+    const script: any = scripts.shift();
     if (!script) throw new Error('No scripted response left for ' + this.url);
+    const first = script[0];
+    if (first && first.status && first.status >= 400) {
+      // non-SSE error response (what XHR reports for 4xx/5xx)
+      this.readyState = 4;
+      this.status = first.status;
+      this.responseText = first.raw ?? JSON.stringify({ error: { message: first.message ?? 'err' } });
+      setTimeout(() => this.onreadystatechange?.(), 1);
+      return;
+    }
     const lines: string[] = [];
     for (const step of script) lines.push('data: ' + JSON.stringify(step.body));
     lines.push('data: [DONE]');
@@ -415,6 +428,172 @@ console.log('\n[8] MCP client');
   assert(!roTools.some((t) => t.name.startsWith('mcp__')), 'readonly mode hides MCP tools');
   const buildTools = toolsForMode([...TOOLS, ...defs], 'build');
   assert(buildTools.some((t) => t.name === 'mcp__m1__search_docs'), 'build mode includes MCP tools');
+
+  (globalThis as any).fetch = origFetch;
+}
+
+// ---------- 9. wire format (the400 "tools must be type function" fix) ----------
+console.log('\n[9] Wire format');
+{
+  scripts = [[sse({ choices: [{ delta: { content: 'hi' }, finish_reason: 'stop' }] })]];
+  const handle = streamChat({
+    apiKey: 'k',
+    baseUrl: 'https://example.test',
+    model: 'm',
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [{ name: 'read_file', description: 'd', parameters: { type: 'object', properties: {} } }],
+  });
+  const res = await handle.done;
+  const sent = FakeXHR.sentBodies[FakeXHR.sentBodies.length - 1];
+  assert(!res.error, 'stream ok');
+  assert(
+    sent.tools?.[0]?.type === 'function' && sent.tools[0].function?.name === 'read_file',
+    'tools wrapped as {type:"function", function:{…}}',
+  );
+  assert(sent.tools[0].function.parameters.type === 'object', 'parameters live under function');
+
+  // already-wrapped tools pass through unchanged
+  scripts = [[sse({ choices: [{ delta: { content: 'x' }, finish_reason: 'stop' }] })]];
+  await streamChat({
+    apiKey: 'k',
+    baseUrl: 'https://example.test',
+    model: 'm',
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [{ type: 'function', function: { name: 'a', description: '', parameters: { type: 'object', properties: {} } } }],
+  }).done;
+  const sent2 = FakeXHR.sentBodies[FakeXHR.sentBodies.length - 1];
+  assert(sent2.tools[0].type === 'function' && !('name' in sent2.tools[0]), 'pre-wrapped tools not double-wrapped');
+}
+
+// ---------- 10. transcript repair (the "works once, then400 forever" fix) ----------
+console.log('\n[10] Transcript repair');
+{
+  // unanswered tool_calls → synthetic result appended
+  const t1 = buildTranscript([
+    { kind: 'user', id: '1', text: 'go', at: 1 },
+    {
+      kind: 'assistant',
+      id: '2',
+      text: '',
+      at: 2,
+      model: 'm',
+      toolCalls: [{ id: 'c1', function: { name: 'write_file', arguments: '{}' } }],
+    },
+    { kind: 'error', id: '3', text: '400 boom', at: 3 },
+  ] as any);
+  assert(t1.length === 3, `unanswered call repaired to user+assistant+tool (got ${t1.length})`);
+  assert(
+    t1.some((m) => m.role === 'tool' && m.tool_call_id === 'c1' && String((m as any).content).includes('interrupted')),
+    'synthetic interrupted tool result present',
+  );
+
+  // orphan tool result (assistant item was an empty one that got dropped) → removed
+  const t2 = buildTranscript([
+    { kind: 'user', id: '1', text: 'go', at: 1 },
+    { kind: 'assistant', id: '2', text: '', at: 2, model: 'm' }, // empty assistant dropped
+    { kind: 'tool', id: '4', callId: 'ghost', name: 'x', args: '{}', result: '{}', status: 'ok', at: 4 },
+    { kind: 'user', id: '5', text: 'again', at: 5 },
+  ] as any);
+  assert(t2.length === 2 && t2.every((m) => m.role === 'user'), 'empty assistant + orphan tool dropped');
+  assert(t2[0].role === 'user' && t2[1].role === 'user', 'both user messages survive');
+
+  // answered chain stays intact
+  const t3 = buildTranscript([
+    { kind: 'user', id: '1', text: 'go', at: 1 },
+    { kind: 'assistant', id: '2', text: '', at: 2, model: 'm', toolCalls: [{ id: 'c1', function: { name: 'read_file', arguments: '{}' } }] },
+    { kind: 'tool', id: '3', callId: 'c1', name: 'read_file', args: '{}', result: '{"ok":true}', status: 'ok', at: 3 },
+    { kind: 'assistant', id: '4', text: 'done', at: 4, model: 'm' },
+  ] as any);
+  assert(t3.length === 4 && t3[2].role === 'tool' && (t3[3] as any).content === 'done', 'healthy chain untouched');
+}
+
+// ---------- 11. retry on transient statuses (the429 fix) ----------
+console.log('\n[11] Retry on429');
+{
+  scripts = [
+    [{ status: 429, message: 'Rate limited by provider' }],
+    [sse({ choices: [{ delta: { content: 'recovered' }, finish_reason: 'stop' }] })],
+  ];
+  const result = await runLoop({
+    apiKey: 'k',
+    baseUrl: 'https://example.test',
+    model: 'm',
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [],
+    hooks: {
+      onTextDelta: () => {},
+      onStepStart: () => {},
+      onStepDone: () => {},
+      requestApproval: async () => 'allow',
+      onToolStart: () => {},
+      onToolEnd: () => {},
+      shouldAbort: () => false,
+    },
+    decide: async () => 'allow',
+    execute: async () => ({ result: '{}', changed: false }),
+  });
+  assert(result.stop === 'done', `retry recovers from429 (stop=${result.stop}, err=${result.error ?? '-'})`);
+  assert(
+    result.messages.some((m) => m.role === 'assistant' && String(m.content ?? '').includes('recovered')),
+    'retried response content present',
+  );
+
+  //400 must NOT retry (permanent — one shot)
+  scripts = [[{ status: 400, message: 'bad request' }]];
+  const r2 = await runLoop({
+    apiKey: 'k',
+    baseUrl: 'https://example.test',
+    model: 'm',
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [],
+    hooks: {
+      onTextDelta: () => {},
+      onStepStart: () => {},
+      onStepDone: () => {},
+      requestApproval: async () => 'allow',
+      onToolStart: () => {},
+      onToolEnd: () => {},
+      shouldAbort: () => false,
+    },
+    decide: async () => 'allow',
+    execute: async () => ({ result: '{}', changed: false }),
+  });
+  assert(r2.stop === 'error' && scripts.length === 0, '400 fails fast without retry');
+}
+
+// ---------- 12. GitHub device-flow sign-in (mocked) ----------
+console.log('\n[12] GitHub device flow');
+{
+  const origFetch = (globalThis as any).fetch;
+  let calls = 0;
+  (globalThis as any).fetch = async (_url: string, init: any) => {
+    calls++;
+    const params = new URLSearchParams(init.body ?? '');
+    const isDevice = String(_url).includes('/login/device/code');
+    const body = isDevice
+      ? { device_code: 'dev123', user_code: 'WDJB-MJHT', verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 3 }
+      : calls <= 2
+        ? { error: 'authorization_pending' }
+        : { access_token: 'gho_testtoken' };
+    return {
+      status: 200,
+      headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify(body),
+      json: async () => body,
+    };
+  };
+
+  const start = await startGitHubDeviceFlow('Iv1.testclient', 'repo read:user');
+  assert(start.ok && start.data?.user_code === 'WDJB-MJHT', 'device code issued');
+  assert(!!start.data?.verification_uri.includes('github.com/login/device'), 'verification uri');
+
+  const p1 = await pollGitHubDeviceFlow(start.data!);
+  assert(p1.status === 'pending', 'poll → authorization_pending');
+  const p2 = await pollGitHubDeviceFlow(start.data!);
+  assert(p2.status === 'ok' && (p2 as any).token === 'gho_testtoken', 'poll → token');
+
+  const bad = await startGitHubDeviceFlow('', 'repo');
+  assert(!bad.ok, 'empty client id rejected');
 
   (globalThis as any).fetch = origFetch;
 }

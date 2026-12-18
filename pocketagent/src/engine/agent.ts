@@ -53,6 +53,54 @@ function clipResult(s: string): string {
   return s.length > TOOL_RESULT_MAX ? s.slice(0, TOOL_RESULT_MAX) + '\n…[result truncated]' : s;
 }
 
+/** Transient statuses worth retrying (nothing streamed yet). */
+const RETRYABLE = new Set([429, 408, 500, 502, 503, 504]);
+const RETRY_DELAYS_MS = [1500, 4000];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((res) => setTimeout(res, ms));
+}
+
+async function streamWithRetry(
+  opts: LoopOpts,
+  messages: Msg[],
+  setStream: (h: StreamHandle | undefined) => void,
+): Promise<Awaited<StreamHandle['done']>> {
+  for (let attempt = 0; ; attempt++) {
+    const handle = streamChat({
+      apiKey: opts.apiKey,
+      baseUrl: opts.baseUrl,
+      model: opts.model,
+      messages,
+      tools: opts.tools,
+      maxTokens: opts.maxTokens,
+      title: opts.title,
+      referer: opts.referer,
+      handlers: {
+        onDelta: (t) => opts.hooks.onTextDelta(t),
+        onToolCallDelta: () => {},
+      },
+    });
+    setStream(handle);
+    const res = await handle.done;
+    setStream(undefined);
+    const canRetry =
+      !res.aborted &&
+      res.error != null &&
+      res.status != null &&
+      RETRYABLE.has(res.status) &&
+      !res.content &&
+      res.toolCalls.length === 0 &&
+      attempt < RETRY_DELAYS_MS.length &&
+      !opts.hooks.shouldAbort();
+    if (canRetry) {
+      await sleep(RETRY_DELAYS_MS[attempt]);
+      continue;
+    }
+    return res;
+  }
+}
+
 export async function runLoop(opts: LoopOpts): Promise<LoopResult> {
   const maxSteps = opts.maxSteps ?? 25;
   const messages: Msg[] = [...opts.messages];
@@ -73,23 +121,9 @@ export async function runLoop(opts: LoopOpts): Promise<LoopResult> {
     }
     opts.hooks.onStepStart(steps);
 
-    const handle = streamChat({
-      apiKey: opts.apiKey,
-      baseUrl: opts.baseUrl,
-      model: opts.model,
-      messages,
-      tools: opts.tools,
-      maxTokens: opts.maxTokens,
-      title: opts.title,
-      referer: opts.referer,
-      handlers: {
-        onDelta: (t) => opts.hooks.onTextDelta(t),
-        onToolCallDelta: () => {},
-      },
+    const res = await streamWithRetry(opts, messages, (h) => {
+      activeStream = h;
     });
-    activeStream = handle;
-    const res = await handle.done;
-    activeStream = undefined;
 
     if (res.aborted) {
       return { messages, stop: 'aborted', usage, steps };

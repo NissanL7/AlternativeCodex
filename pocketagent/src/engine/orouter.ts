@@ -18,6 +18,8 @@ export interface StreamResult {
   toolCalls: ToolCall[];
   content: string;
   error?: string;
+  /** HTTP status when the error came from a non-2xx response (for retry logic). */
+  status?: number;
   aborted?: boolean;
 }
 
@@ -58,6 +60,7 @@ export function streamChat(opts: StreamOpts): StreamHandle {
   let finishReason: string | null = null;
   let usage: Usage | undefined;
   let errorMsg: string | undefined;
+  let httpStatus: number | undefined;
   let aborted = false;
   let doneFlag = false;
 
@@ -70,7 +73,7 @@ export function streamChat(opts: StreamOpts): StreamHandle {
   const finish = () => {
     if (doneFlag) return;
     doneFlag = true;
-    resolveFn({ finishReason, usage, toolCalls, content, error: errorMsg, aborted });
+    resolveFn({ finishReason, usage, toolCalls, content, error: errorMsg, status: httpStatus, aborted });
   };
 
   const handleObj = (obj: any) => {
@@ -154,7 +157,8 @@ export function streamChat(opts: StreamOpts): StreamHandle {
             finish();
           }
         } else if (xhr.status >= 400) {
-          errorMsg = extractError(xhr.responseText, xhr.status);
+          httpStatus = xhr.status;
+          errorMsg = extractError(xhr.responseText, xhr.status, opts.model);
           finish();
         } else finish();
       }
@@ -179,8 +183,8 @@ export function streamChat(opts: StreamOpts): StreamHandle {
     stream: true,
   };
   if (opts.tools && opts.tools.length > 0) {
-    body.tools = opts.tools;
-    if (opts.toolChoice) body.tool_choice = opts.toolChoice;
+    body.tools = opts.tools.map(wireTool);
+    if (opts.toolChoice) body.tool_choice = wireToolChoice(opts.toolChoice);
   }
   if (opts.maxTokens) body.max_tokens = opts.maxTokens;
 
@@ -204,7 +208,33 @@ export function streamChat(opts: StreamOpts): StreamHandle {
   };
 }
 
-function extractError(responseText: string, status: number): string {
+/**
+ * Chat-Completions tools are `{type:"function", function:{…}}` — providers
+ * behind OpenRouter validate this strictly (`0.type: expected "function"`),
+ * so normalize whatever we hold into the exact wire shape.
+ */
+export function wireTool(t: any): unknown {
+  if (t && t.type === 'function' && t.function) return t;
+  if (t && t.function) return { type: 'function', function: t.function };
+  return {
+    type: 'function',
+    function: {
+      name: t?.name ?? 'unknown',
+      description: t?.description ?? '',
+      parameters: t?.parameters ?? { type: 'object', properties: {} },
+    },
+  };
+}
+
+function wireToolChoice(tc: any): unknown {
+  if (typeof tc === 'string') return tc;
+  if (tc && tc.type === 'function' && tc.function) return tc;
+  if (tc && tc.name) return { type: 'function', function: { name: tc.name } };
+  return tc;
+}
+
+function extractError(responseText: string, status: number, model?: string): string {
+  const modelBit = model ? ` (model: ${model})` : '';
   try {
     const obj = JSON.parse(responseText);
     const msg = obj?.error?.message ?? obj?.message ?? JSON.stringify(obj);
@@ -212,7 +242,18 @@ function extractError(responseText: string, status: number): string {
     if (status === 404 && /tool/i.test(msg)) {
       return 'This model does not support tool calling (404 no endpoints support tool use). Pick a tool-capable model in the model picker.';
     }
-    if (status === 402) return `402 — insufficient OpenRouter credits. ${msg}`;
+    if (status === 402) {
+      return (
+        `402 — insufficient OpenRouter credits${modelBit}. ${msg} ` +
+        `Your account has no credit balance: add credits at openrouter.ai/settings/credits, ` +
+        `or pick a $0 model — open the model picker and choose the FREE group.`
+      );
+    }
+    if (status === 429) return `429 — rate limited by the provider${modelBit}. ${msg}`;
+    if (status >= 500) return `${status} — provider error${modelBit}. ${msg}`;
+    if (status === 400 && /type.*function|expected\s*["']function["']/i.test(msg)) {
+      return `400 — the provider rejected our tool format${modelBit}. ${msg} (fixed in v3 — if you see this, update the app.)`;
+    }
     return `${status} — ${msg}`;
   } catch {
     return `${status} — ${responseText.slice(0, 400)}`;

@@ -14,6 +14,8 @@ export interface McpServerConfig {
   url: string;
   /** optional value for the Authorization header, e.g. "Bearer xyz" */
   auth?: string;
+  /** extra headers (e.g. {"X-API-Key": "…"} for servers that need them) */
+  headers?: Record<string, string>;
   enabled: boolean;
 }
 
@@ -43,6 +45,7 @@ async function post(
     Accept: 'application/json, text/event-stream',
   };
   if (server.auth) headers['Authorization'] = server.auth;
+  if (server.headers) Object.assign(headers, server.headers);
   if (sessionId) headers['Mcp-Session-Id'] = sessionId;
 
   const ctrl = new AbortController();

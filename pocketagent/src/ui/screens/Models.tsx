@@ -43,15 +43,22 @@ export default function ModelsScreen({ visible, selected, onSelect, onClose, mod
     const filtered = needle
       ? models.filter((m) => (m.name ?? '').toLowerCase().includes(needle) || m.id.toLowerCase().includes(needle))
       : models;
-    const g: Record<string, ORModel[]> = { 'coding agents': [], vision: [], 'text · cheap': [], other: [] };
+    const g: Record<string, ORModel[]> = { 'free ($0)': [], 'coding agents': [], vision: [], 'text · cheap': [], other: [] };
     const tools = (m: ORModel) => (m.supported_parameters ?? []).includes('tools');
     const imageIn = (m: ORModel) => m.architecture?.input_modalities?.includes('image');
+    const free = (m: ORModel) => {
+      const p = m.pricing;
+      if (!p || p.prompt === undefined || p.completion === undefined) return false;
+      return parseFloat(p.prompt) === 0 && parseFloat(p.completion) === 0;
+    };
     const cheap = (m: ORModel) => {
       const perM = parseFloat(m.pricing?.prompt ?? '0') * 1_000_000;
       return (m.context_length ?? 0) >= 64000 && perM > 0 && perM < 3;
     };
     for (const m of filtered) {
-      if (tools(m) && imageIn(m)) g['coding agents'].push(m);
+      // $0 models first — accounts without credits (402) can only use these.
+      if (free(m)) g['free ($0)'].push(m);
+      else if (tools(m) && imageIn(m)) g['coding agents'].push(m);
       else if (imageIn(m)) g.vision.push(m);
       else if (tools(m)) g['coding agents'].push(m);
       else if (cheap(m)) g['text · cheap'].push(m);

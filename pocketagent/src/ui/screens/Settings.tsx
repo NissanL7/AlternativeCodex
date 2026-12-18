@@ -1,12 +1,17 @@
-// Settings — appearance, model + key, MCP servers, permissions.
+// Settings — appearance, model + key, MCP servers (presets + GitHub sign-in),
+// permissions, data backup.
 
-
-import React, { useState } from 'react';
-import { Alert, Linking, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
+import React, { useRef, useState } from 'react';
+import { Alert, Linking, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
+import { File } from 'expo-file-system';
+import { StorageAccessFramework } from 'expo-file-system/legacy';
 import { shortModel } from '../../engine/types';
 import { mcpInitialize, mcpListTools, mcpInvalidate, type McpServerConfig } from '../../engine/mcp';
+import { GITHUB_MCP_SCOPES, pollGitHubDeviceFlow, startGitHubDeviceFlow, type DeviceSession } from '../../engine/oauth';
 import { clearSessionApprovals, validateKey } from '../../store/runner';
 import { useSettings } from '../../store/settings';
+import { useSessions } from '../../store/sessions';
+import { useWorkspace } from '../../store/workspaceStore';
 import { mono, PAD_TOP, R, usePalette } from '../theme';
 import { Glass, Icon, IconButton, SectionLabel } from '../glass';
 
@@ -30,6 +35,156 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
   const [keyState, setKeyState] = useState<'idle' | 'checking' | 'ok' | 'bad'>('idle');
   const [mcpForm, setMcpForm] = useState({ name: '', url: '', auth: '' });
   const [mcpStatus, setMcpStatus] = useState<Record<string, { busy?: boolean; msg?: string; ok?: boolean }>>({});
+  const [ghDevice, setGhDevice] = useState<DeviceSession | null>(null);
+  const [ghMsg, setGhMsg] = useState<{ text: string; ok?: boolean } | null>(null);
+  const ghTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [dataMsg, setDataMsg] = useState<string | null>(null);
+
+  // ---- MCP presets (one-tap, no fields) ----
+  const addMcpPreset = async (kind: 'github' | 'context7') => {
+    const def =
+      kind === 'github'
+        ? { name: 'GitHub', url: 'https://api.githubcopilot.com/mcp/' }
+        : { name: 'Context7', url: 'https://mcp.context7.com/mcp' };
+    const existing = s.mcpServers.find((x) => x.url === def.url);
+    if (existing) {
+      await testMcp(existing);
+      return;
+    }
+    const srv: McpServerConfig = { id: `${kind}-${Date.now().toString(36)}`, ...def, enabled: true };
+    s.set({ mcpServers: [...s.mcpServers, srv] });
+    await testMcp(srv);
+  };
+
+  // ---- GitHub device-flow sign-in (no token pasting) ----
+  const startGhSignIn = async () => {
+    if (ghTimer.current) clearTimeout(ghTimer.current);
+    const start = await startGitHubDeviceFlow(s.githubClientId, GITHUB_MCP_SCOPES);
+    if (!start.ok || !start.data) {
+      setGhMsg({ text: start.error ?? 'Could not start device flow.', ok: false });
+      return;
+    }
+    const session = start.data;
+    setGhDevice(session);
+    setGhMsg({ text: `Waiting for approval of code ${session.user_code}…` });
+    let intervalMs = session.interval * 1000;
+    const deadline = Date.now() + session.expires_in * 1000;
+    const tick = async () => {
+      if (Date.now() > deadline) {
+        setGhMsg({ text: 'Device code expired — start again.', ok: false });
+        setGhDevice(null);
+        return;
+      }
+      const r = await pollGitHubDeviceFlow(session);
+      if (r.status === 'pending') {
+        ghTimer.current = setTimeout(tick, intervalMs);
+        return;
+      }
+      if (r.status === 'slow_down') {
+        intervalMs = r.interval * 1000;
+        ghTimer.current = setTimeout(tick, intervalMs);
+        return;
+      }
+      if (r.status === 'ok') {
+        const st = useSettings.getState();
+        const servers = [...st.mcpServers];
+        let target = servers.find((x) => x.url.includes('api.githubcopilot.com'));
+        if (!target) {
+          target = { id: 'github', name: 'GitHub', url: 'https://api.githubcopilot.com/mcp/', enabled: true };
+          servers.push(target);
+        }
+        const idx = servers.indexOf(target);
+        servers[idx] = { ...target, auth: `Bearer ${r.token}` };
+        st.set({ mcpServers: servers });
+        setGhDevice(null);
+        setGhMsg({ text: 'Signed in — connecting…', ok: true });
+        mcpInvalidate(servers[idx].id);
+        const listed = await mcpListTools(servers[idx], true);
+        setMcpStatus((m) => ({
+          ...m,
+          [servers[idx].id]: listed.ok
+            ? { msg: `signed in · ${listed.tools.length} tools`, ok: true }
+            : { msg: listed.error ?? 'connected but tools/list failed', ok: false },
+        }));
+        setGhMsg(listed.ok ? { text: `GitHub connected — ${listed.tools.length} tools.`, ok: true } : { text: listed.error ?? 'Connected, but tools/list failed.', ok: false });
+        return;
+      }
+      setGhMsg({ text: r.error, ok: false });
+      setGhDevice(null);
+    };
+    ghTimer.current = setTimeout(tick, intervalMs);
+  };
+
+  // ---- Data backup: export to / import from device storage (Android SAF) ----
+  const exportData = async () => {
+    try {
+      const perm = await StorageAccessFramework.requestDirectoryPermissionsAsync();
+      if (!perm.granted) {
+        setDataMsg('Export cancelled — no folder chosen.');
+        return;
+      }
+      const ws = useWorkspace.getState();
+      const ss = useSessions.getState();
+      const payload = JSON.stringify(
+        {
+          app: 'alter-codex',
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          note: 'Sessions + AI workspace files. API key intentionally excluded.',
+          sessions: ss.sessions,
+          order: ss.order,
+          projects: ws.projects,
+          activeId: ws.activeId,
+        },
+        null,
+        1,
+      );
+      let uri = await StorageAccessFramework.createFileAsync(perm.directoryUri, 'altercodex-backup.json', 'application/json').catch(async () => {
+        // some Android builds want the name without extension
+        return StorageAccessFramework.createFileAsync(perm.directoryUri, 'altercodex-backup', 'application/json');
+      });
+      await StorageAccessFramework.writeAsStringAsync(uri, payload);
+      const fileCount = Object.values(ws.projects).reduce((n, pr) => n + Object.keys(pr.ws.files).length, 0);
+      setDataMsg(`Exported ${ss.order.length} sessions + ${fileCount} files to the folder you picked.`);
+    } catch (e: any) {
+      setDataMsg(`Export failed: ${e?.message ?? e}`);
+    }
+  };
+
+  const importData = async () => {
+    try {
+      const pick = await File.pickFileAsync();
+      if (pick.canceled || !pick.result) {
+        setDataMsg('Import cancelled.');
+        return;
+      }
+      const data = await pick.result.json();
+      if (data?.app !== 'alter-codex' || !data.sessions || !data.projects) {
+        setDataMsg('That file is not an alter Codex backup.');
+        return;
+      }
+      const nSessions = Object.keys(data.sessions).length;
+      const nFiles = Object.values<any>(data.projects).reduce((n: number, pr: any) => n + Object.keys(pr?.ws?.files ?? {}).length, 0);
+      Alert.alert(
+        'Restore backup?',
+        `This replaces current sessions and workspace files with the backup:\n\n${nSessions} sessions · ${nFiles} workspace files\n\nAPI key and settings stay as they are.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Restore',
+            style: 'destructive',
+            onPress: () => {
+              useSessions.setState({ sessions: data.sessions, order: data.order ?? Object.keys(data.sessions) });
+              useWorkspace.setState({ projects: data.projects, activeId: data.activeId ?? Object.keys(data.projects)[0] });
+              setDataMsg(`Restored ${nSessions} sessions and ${nFiles} files.`);
+            },
+          },
+        ],
+      );
+    } catch (e: any) {
+      setDataMsg(`Import failed: ${e?.message ?? e}`);
+    }
+  };
 
   const runKeyTest = async () => {
     setKeyState('checking');
@@ -209,6 +364,121 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
             (auto mode skips the prompt).
           </Text>
 
+          {/* one-tap presets */}
+          <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
+            <Pressable onPress={() => addMcpPreset('github')} style={[styles.presetBtn, { borderColor: p.accent }]}>
+              <Icon name="logo-github" size={14} color={p.accent} />
+              <Text style={{ color: p.accent, fontSize: 12.5, fontWeight: '700' }}>GitHub</Text>
+            </Pressable>
+            <Pressable onPress={() => addMcpPreset('context7')} style={[styles.presetBtn, { borderColor: p.accent }]}>
+              <Icon name="library" size={14} color={p.accent} />
+              <Text style={{ color: p.accent, fontSize: 12.5, fontWeight: '700' }}>Context7 docs</Text>
+            </Pressable>
+            <View style={[styles.presetBtn, { borderColor: p.glassBorder, opacity: 0.7 }]}>
+              <Icon name="help-circle" size={14} color={p.sub} />
+              <Text style={{ color: p.sub, fontSize: 12.5, fontWeight: '600' }}>or add any URL</Text>
+            </View>
+          </View>
+
+          {/* GitHub sign-in — Claude-style, no token pasting */}
+          <View style={[styles.mcpCard, { borderColor: p.glassBorder, backgroundColor: p.glassTint }]}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
+              <View style={[styles.mcpIcon, { backgroundColor: p.accentSoft }]}>
+                <Icon name="logo-github" size={15} color={p.accent} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: p.text, fontWeight: '700', fontSize: 14 }}>Sign in with GitHub</Text>
+                <Text style={{ color: p.faint, fontSize: 11.5 }}>
+                  device-code flow · no PAT, no secret · MCP + future cloud backup
+                </Text>
+              </View>
+            </View>
+
+            {!s.githubClientId ? (
+              <>
+                <Text style={{ color: p.sub, fontSize: 11.5, lineHeight: 16.5, marginTop: 9 }}>
+                  One-time setup: create a free OAuth App and paste its{' '}
+                  <Text style={{ color: p.accent, fontWeight: '700' }}>Client ID</Text> (public — it is not a token or
+                  secret). Callback URL can be any valid URL.
+                </Text>
+                <View style={{ flexDirection: 'row', gap: 7, marginTop: 9 }}>
+                  <Pressable
+                    onPress={() =>
+                      Linking.openURL(
+                        'https://github.com/settings/developers/new?name=alter-codex&homepage=https://github.com&callback_url=https://example.com/callback',
+                      )
+                    }
+                    style={[styles.smallBtn, { borderColor: p.accent }]}
+                  >
+                    <Icon name="open-outline" size={12} color={p.accent} />
+                    <Text style={{ color: p.accent, fontSize: 12, fontWeight: '700' }}>Create OAuth App</Text>
+                  </Pressable>
+                </View>
+                <TextInput
+                  value={s.githubClientId}
+                  onChangeText={(v) => s.set({ githubClientId: v.trim() })}
+                  placeholder="Client ID — e.g. Iv1.a1b2c3d4e5f6g7h8"
+                  placeholderTextColor={p.faint}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[styles.input, { color: p.text, backgroundColor: p.code, borderColor: p.glassBorder }]}
+                />
+              </>
+            ) : null}
+
+            {s.githubClientId && !ghDevice && (
+              <Pressable
+                onPress={startGhSignIn}
+                disabled={!!ghMsg && ghMsg.text.includes('Waiting')}
+                style={[styles.saveBtn, { backgroundColor: p.accent, marginTop: 8, opacity: ghMsg?.text.includes('Waiting') ? 0.6 : 1 }]}
+              >
+                <Icon name="log-in" size={15} color="#fff" />
+                <Text style={{ color: '#fff', fontWeight: '700', fontSize: 13.5 }}>
+                  {ghMsg?.text.includes('Waiting') ? 'Waiting for browser…' : 'Sign in with GitHub'}
+                </Text>
+              </Pressable>
+            )}
+
+            {ghDevice && (
+              <View style={{ alignItems: 'center', marginTop: 10 }}>
+                <Text style={{ color: p.faint, fontSize: 11.5 }}>On any device, open</Text>
+                <Text style={{ color: p.text, fontSize: 13, fontWeight: '700', marginTop: 2 }}>
+                  github.com/login/device
+                </Text>
+                <View style={[styles.codeBox, { borderColor: p.accent, backgroundColor: p.code }]}>
+                  <Text style={{ color: p.accent, fontSize: 30, fontWeight: '800', letterSpacing: 3, fontFamily: mono }}>
+                    {ghDevice.user_code}
+                  </Text>
+                </View>
+                <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                  <Pressable
+                    onPress={() => Linking.openURL(ghDevice.verification_uri)}
+                    style={[styles.smallBtn, { borderColor: p.accent }]}
+                  >
+                    <Icon name="open-outline" size={12} color={p.accent} />
+                    <Text style={{ color: p.accent, fontSize: 12, fontWeight: '700' }}>Open browser</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => {
+                      if (ghTimer.current) clearTimeout(ghTimer.current);
+                      setGhDevice(null);
+                      setGhMsg({ text: 'Sign-in cancelled.', ok: false });
+                    }}
+                    style={[styles.smallBtn, { borderColor: p.glassBorder }]}
+                  >
+                    <Text style={{ color: p.sub, fontSize: 12, fontWeight: '700' }}>Cancel</Text>
+                  </Pressable>
+                </View>
+              </View>
+            )}
+
+            {ghMsg && (
+              <Text style={{ color: ghMsg.ok ? p.green : p.red, fontSize: 12, marginTop: 9 }} numberOfLines={3}>
+                {ghMsg.text}
+              </Text>
+            )}
+          </View>
+
           {s.mcpServers.map((srv) => {
             const st = mcpStatus[srv.id];
             return (
@@ -350,6 +620,39 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
           </Pressable>
         </Glass>
 
+        {/* data & backup */}
+        <SectionLabel>Data &amp; backup</SectionLabel>
+        <Glass radius={R.lg} style={{ marginBottom: 16 }} contentStyle={{ padding: 14 }}>
+          <Text style={{ color: p.sub, fontSize: 12.5, lineHeight: 18 }}>
+            Sessions, settings and every file the AI writes live in the app's private storage
+            (<Text style={{ color: p.accent, fontFamily: mono, fontSize: 11.5 }}>data/data/com.altercodex.app</Text>)
+            — persistent across restarts, but removed if the app is uninstalled. Export makes a copy in any folder you
+            pick (e.g. Documents/alterCodex) so your data survives independently. The API key is never written to the
+            backup.
+          </Text>
+          {Platform.OS === 'android' ? (
+            <View style={{ flexDirection: 'row', gap: 9, marginTop: 12 }}>
+              <Pressable onPress={exportData} style={[styles.saveBtn, { backgroundColor: p.accent, flex: 1, marginTop: 0 }]}>
+                <Icon name="download-outline" size={15} color="#fff" />
+                <Text style={{ color: '#fff', fontWeight: '700', fontSize: 13 }}>Export backup</Text>
+              </Pressable>
+              <Pressable onPress={importData} style={[styles.dangerBtn, { flex: 1, marginTop: 0, borderColor: p.accent }]}>
+                <Icon name="cloud-upload-outline" size={15} color={p.accent} />
+                <Text style={{ color: p.accent, fontWeight: '700', fontSize: 13 }}>Restore</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <Text style={{ color: p.faint, fontSize: 12, marginTop: 10 }}>
+              Backup / restore is available on the Android app.
+            </Text>
+          )}
+          {dataMsg && (
+            <Text style={{ color: p.sub, fontSize: 12, marginTop: 10 }} numberOfLines={4}>
+              {dataMsg}
+            </Text>
+          )}
+        </Glass>
+
         <Text style={{ color: p.faint, fontSize: 11, textAlign: 'center', marginTop: 6, lineHeight: 16 }}>
           alter Codex v2.0.0 · standalone agent · runs on OpenRouter
         </Text>
@@ -413,5 +716,22 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     paddingHorizontal: 11,
     paddingVertical: 6,
+  },
+  presetBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  codeBox: {
+    borderWidth: 1.5,
+    borderRadius: R.md,
+    paddingHorizontal: 22,
+    paddingVertical: 13,
+    marginTop: 8,
+    alignItems: 'center',
   },
 });

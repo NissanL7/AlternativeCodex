@@ -199,17 +199,30 @@ export const useSessions = create<SessionsState>()(
   ),
 );
 
-/** Build the OpenRouter message list from display items. */
+/**
+ * Build the OpenRouter message list from display items.
+ *
+ * Repairs tool chains so a run that was stopped mid-tool-loop (or crashed)
+ * can never poison future requests: every tool_call gets exactly one answer
+ * (missing ones become a synthetic "interrupted" result) and orphan tool
+ * messages with no preceding call are dropped. Providers reject transcripts
+ * with unanswered tool_calls with a generic 400 forever.
+ */
 export function buildTranscript(items: Item[]): import('../engine/types').Msg[] {
-  const out: import('../engine/types').Msg[] = [];
+  const raw: import('../engine/types').Msg[] = [];
   for (const it of items) {
-    if (it.kind === 'user') out.push({ role: 'user', content: it.text });
+    if (it.kind === 'user') raw.push({ role: 'user', content: it.text });
     else if (it.kind === 'assistant') {
+      const hasCalls = !!(it.toolCalls && it.toolCalls.length);
+      // An empty assistant (a run that errored at step start) with no tool
+      // calls is invalid as `content:null` — providers reject the whole
+      // transcript with a generic 400. Drop it.
+      if (!it.text && !hasCalls) continue;
       const msg: import('../engine/types').Msg = { role: 'assistant', content: it.text || null };
-      if (it.toolCalls && it.toolCalls.length) msg.tool_calls = it.toolCalls;
-      out.push(msg);
+      if (hasCalls) msg.tool_calls = it.toolCalls;
+      raw.push(msg);
     } else if (it.kind === 'tool') {
-      out.push({
+      raw.push({
         role: 'tool',
         tool_call_id: it.callId,
         name: it.name,
@@ -218,8 +231,40 @@ export function buildTranscript(items: Item[]): import('../engine/types').Msg[] 
     }
     // notes/errors are display-only
   }
-  // OpenRouter/OpenAI: trailing tool messages without a final assistant are fine,
-  // but a leading non-user message is not — ensure first is user/system.
-  while (out.length && out[0].role !== 'user') out.shift();
+
+  // OpenRouter/OpenAI: a leading non-user message is invalid — trim first,
+  // then repair tool chains over what remains.
+  while (raw.length && raw[0].role !== 'user') raw.shift();
+
+  const synthetic = (id: string, name: string): import('../engine/types').Msg => ({
+    role: 'tool',
+    tool_call_id: id,
+    name: name || 'unknown',
+    content: JSON.stringify({ ok: false, error: 'interrupted — no result was recorded for this call' }),
+  });
+
+  const out: import('../engine/types').Msg[] = [];
+  let pending: { id: string; name: string }[] = [];
+  const flushPending = () => {
+    for (const p of pending) out.push(synthetic(p.id, p.name));
+    pending = [];
+  };
+
+  for (const msg of raw) {
+    if (msg.role === 'tool') {
+      const idx = pending.findIndex((p) => p.id === msg.tool_call_id);
+      if (idx === -1) continue; // orphan tool result — drop
+      pending.splice(idx, 1);
+      out.push(msg);
+      continue;
+    }
+    // user / assistant arrives: anything still unanswered gets synthesized
+    flushPending();
+    if (msg.role === 'assistant' && msg.tool_calls?.length) {
+      pending = msg.tool_calls.map((c) => ({ id: c.id, name: c.function?.name ?? '' }));
+    }
+    out.push(msg);
+  }
+  flushPending();
   return out;
 }
