@@ -10,9 +10,20 @@ import { collectMcpTools, executeMcpTool, mcpInitialize, mcpListTools, type McpS
 import { TOOLS, executeTool, type ToolCtx } from '../src/engine/tools';
 import { buildSystemPrompt } from '../src/engine/prompt';
 import { allSkills } from '../src/engine/skills';
-import { buildTranscript } from '../src/store/sessions';
+import { buildTranscript, useSessions } from '../src/store/sessions';
+import { useWorkspace } from '../src/store/workspaceStore';
+import { createSession } from '../src/store/runner';
 import { streamChat } from '../src/engine/orouter';
-import { pollGitHubDeviceFlow, startGitHubDeviceFlow } from '../src/engine/oauth';
+import {
+  buildAuthorizeUrl,
+  devicePoll,
+  deviceStart,
+  discoverAuth,
+  exchangeCode,
+  pkcePair,
+  registerClient,
+  sha256Hex,
+} from '../src/engine/mcpAuth';
 import type { Msg } from '../src/engine/types';
 
 let passed = 0;
@@ -561,41 +572,174 @@ console.log('\n[11] Retry on429');
   assert(r2.stop === 'error' && scripts.length === 0, '400 fails fast without retry');
 }
 
-// ---------- 12. GitHub device-flow sign-in (mocked) ----------
-console.log('\n[12] GitHub device flow');
+// ---------- 12. MCP OAuth: crypto vectors + discovery + DCR + device + PKCE ----------
+console.log('\n[12] MCP OAuth (Claude-style auto sign-in)');
 {
+  // -- SHA-256 vectors (pure TS, RN/Hermes-safe) --
+  assert(
+    (await sha256Hex('')) === 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    'sha256 empty vector',
+  );
+  assert(
+    (await sha256Hex('abc')) === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    'sha256 abc vector',
+  );
+
+  // -- PKCE RFC 7636 appendix B --
+  const pk = pkcePair('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk');
+  assert(
+    pk.challenge === 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+    'PKCE S256 RFC 7636 vector',
+  );
+
   const origFetch = (globalThis as any).fetch;
-  let calls = 0;
-  (globalThis as any).fetch = async (_url: string, init: any) => {
-    calls++;
-    const params = new URLSearchParams(init.body ?? '');
-    const isDevice = String(_url).includes('/login/device/code');
-    const body = isDevice
-      ? { device_code: 'dev123', user_code: 'WDJB-MJHT', verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 3 }
-      : calls <= 2
-        ? { error: 'authorization_pending' }
-        : { access_token: 'gho_testtoken' };
-    return {
-      status: 200,
-      headers: { get: () => 'application/json' },
-      text: async () => JSON.stringify(body),
-      json: async () => body,
-    };
+  const asMeta = {
+    issuer: 'https://as.example',
+    authorization_endpoint: 'https://as.example/authorize',
+    token_endpoint: 'https://as.example/token',
+    device_authorization_endpoint: 'https://as.example/device',
+    registration_endpoint: 'https://as.example/register',
+    scopes_supported: ['repo'],
   };
 
-  const start = await startGitHubDeviceFlow('Iv1.testclient', 'repo read:user');
-  assert(start.ok && start.data?.user_code === 'WDJB-MJHT', 'device code issued');
-  assert(!!start.data?.verification_uri.includes('github.com/login/device'), 'verification uri');
+  try {
+    // -- discovery: RFC 9728 protected-resource → RFC 8414 AS metadata --
+    (globalThis as any).fetch = async (url: any) => {
+      const u = String(url);
+      if (u.includes('/.well-known/oauth-protected-resource')) {
+        return {
+          ok: true, status: 200, headers: { get: () => null },
+          json: async () => ({ authorization_servers: ['https://as.example'] }),
+        };
+      }
+      if (u === 'https://as.example/.well-known/oauth-authorization-server') {
+        return { ok: true, status: 200, headers: { get: () => null }, json: async () => asMeta };
+      }
+      return { ok: false, status: 404, headers: { get: () => null }, json: async () => ({}) };
+    };
+    const disc = await discoverAuth('https://mcp.example/mcp');
+    assert(disc.ok && !!disc.meta, 'OAuth discovery resolves AS metadata');
+    assert(disc.meta?.device_authorization_endpoint === 'https://as.example/device', 'discovery keeps device endpoint');
+    assert(disc.meta?.registration_endpoint === 'https://as.example/register', 'discovery keeps registration endpoint');
 
-  const p1 = await pollGitHubDeviceFlow(start.data!);
-  assert(p1.status === 'pending', 'poll → authorization_pending');
-  const p2 = await pollGitHubDeviceFlow(start.data!);
-  assert(p2.status === 'ok' && (p2 as any).token === 'gho_testtoken', 'poll → token');
+    // -- dynamic client registration (public client — no id/secret typed) --
+    (globalThis as any).fetch = async (url: any, init?: any) => {
+      const u = String(url);
+      let body: any = {};
+      if (init?.body) {
+        try { body = JSON.parse(init.body); } catch { body = {}; }
+      }
+      if (u === 'https://as.example/register') {
+        assert(body.token_endpoint_auth_method === 'none', 'DCR registers a public client');
+        assert(
+          Array.isArray(body.redirect_uris) && body.redirect_uris[0] === 'altercodex://oauth/callback',
+          'DCR redirect is altercodex://oauth/callback',
+        );
+        return { ok: true, status: 201, headers: { get: () => null }, json: async () => ({ client_id: 'cli-123' }) };
+      }
+      if (u === 'https://as.example/device') {
+        const form = Object.fromEntries(new URLSearchParams(init?.body ?? ''));
+        assert(form.client_id === 'cli-123', 'device start uses registered client id');
+        return {
+          ok: true, status: 200, headers: { get: () => null },
+          json: async () => ({ device_code: 'dev-1', user_code: 'ABCD-1234', verification_uri: 'https://as.example/activate', interval: 1, expires_in: 60 }),
+        };
+      }
+      return { ok: false, status: 404, headers: { get: () => null }, json: async () => ({}) };
+    };
+    const reg = await registerClient(disc.meta!);
+    assert(reg.ok && reg.clientId === 'cli-123', 'registerClient returns client_id');
 
-  const bad = await startGitHubDeviceFlow('', 'repo');
-  assert(!bad.ok, 'empty client id rejected');
+    // -- device flow: start + poll (pending → ok) --
+    const start = await deviceStart(disc.meta!, 'cli-123');
+    assert(start.ok && start.data?.user_code === 'ABCD-1234', 'deviceStart parses user_code');
+    const session = start.data!;
 
-  (globalThis as any).fetch = origFetch;
+    let devSteps = 0;
+    (globalThis as any).fetch = async (url: any, init?: any) => {
+      const u = String(url);
+      const body = init?.body ? new URLSearchParams(init.body) : null;
+      if (u === 'https://as.example/token') {
+        assert(body?.get('grant_type')?.includes('device_code') === true, 'device poll uses device_code grant');
+        devSteps++;
+        if (devSteps === 1) {
+          return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ error: 'authorization_pending' }) };
+        }
+        return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ access_token: 'at-1', refresh_token: 'rt-1', expires_in: 3600 }) };
+      }
+      return { ok: false, status: 404, headers: { get: () => null }, json: async () => ({}) };
+    };
+    const poll1 = await devicePoll(disc.meta!, session);
+    assert(poll1.status === 'pending', 'device poll surfaces authorization_pending');
+    const poll2 = await devicePoll(disc.meta!, session);
+    assert(poll2.status === 'ok' && (poll2 as any).token === 'at-1' && (poll2 as any).refreshToken === 'rt-1', 'device poll returns tokens');
+    assert(typeof (poll2 as any).expiresIn === 'number', 'device poll parses expires_in');
+
+    // -- authorize URL + PKCE exchange --
+    const { verifier, challenge } = pkcePair();
+    const authUrl = buildAuthorizeUrl(disc.meta!, 'cli-123', challenge, 'st-1');
+    assert(authUrl.startsWith('https://as.example/authorize?'), 'authorize URL points at AS');
+    assert(authUrl.includes('code_challenge=' + encodeURIComponent(challenge)), 'authorize URL carries S256 challenge');
+    assert(authUrl.includes('redirect_uri=' + encodeURIComponent('altercodex://oauth/callback')), 'authorize URL redirect is the deep link');
+
+    (globalThis as any).fetch = async (url: any, init?: any) => {
+      const u = String(url);
+      const body = init?.body ? new URLSearchParams(init.body) : null;
+      if (u === 'https://as.example/token') {
+        assert(body?.get('grant_type') === 'authorization_code', 'exchange uses authorization_code grant');
+        assert(body?.get('code_verifier') === verifier, 'exchange sends the PKCE verifier');
+        return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ access_token: 'at-2', refresh_token: 'rt-2', expires_in: 1800 }) };
+      }
+      return { ok: false, status: 404, headers: { get: () => null }, json: async () => ({}) };
+    };
+    const ex = await exchangeCode(disc.meta!, 'cli-123', 'code-1', verifier);
+    assert(ex.ok && (ex as any).token === 'at-2' && (ex as any).refreshToken === 'rt-2', 'exchangeCode returns tokens');
+  } finally {
+    (globalThis as any).fetch = origFetch;
+  }
+}
+
+// ---------- 13. separate storage per session (own project, fork clone, cleanup) ----------
+console.log('\n[13] Per-session storage');
+{
+  const id = createSession();
+  const st = useSessions.getState();
+  const sess = st.sessions[id];
+  assert(!!sess, 'session created');
+  assert(!!sess && sess.projectId !== 'p-default', 'session owns a private project');
+
+  const wss = useWorkspace.getState();
+  const pid = sess!.projectId;
+  assert(!!wss.projects[pid], 'private project exists');
+
+  // write a file into this session's storage
+  const proj = useWorkspace.getState().projects[pid];
+  const w = new Workspace(proj.ws);
+  w.write('agent-note.txt', 'hello-from-session');
+  useWorkspace.getState().updateWS(pid, w.toJSON());
+
+  // another session must NOT see that file (separate storage)
+  const id2 = createSession();
+  const sess2 = useSessions.getState().sessions[id2];
+  assert(sess2.projectId !== pid, 'second session has a different project');
+  const proj2 = useWorkspace.getState().projects[sess2.projectId];
+  assert(!('agent-note.txt' in proj2.ws.files), 'storage is not shared between sessions');
+
+  // fork clones the storage
+  const fid = useSessions.getState().fork(id)!;
+  const fsess = useSessions.getState().sessions[fid];
+  assert(fsess.projectId !== pid, 'fork gets its own project');
+  const fproj = useWorkspace.getState().projects[fsess.projectId];
+  assert(fproj.ws.files['agent-note.txt'] === 'hello-from-session', 'fork cloned the files');
+
+  // deleting the source session cleans up its orphaned project
+  useSessions.getState().remove(id);
+  assert(!useWorkspace.getState().projects[pid], 'orphan project removed with session');
+
+  // fork keeps its clone
+  assert(!!useWorkspace.getState().projects[fsess.projectId], 'fork storage survives');
+  useSessions.getState().remove(fid);
+  useSessions.getState().remove(id2);
 }
 
 console.log(`\n${failed === 0 ? 'ALL PASSED' : 'FAILURES'} — ${passed} passed, ${failed} failed`);

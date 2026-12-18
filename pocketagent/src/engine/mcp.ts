@@ -16,6 +16,11 @@ export interface McpServerConfig {
   auth?: string;
   /** extra headers (e.g. {"X-API-Key": "…"} for servers that need them) */
   headers?: Record<string, string>;
+  /** OAuth material (filled by the auto sign-in flow) */
+  clientId?: string;
+  refreshToken?: string;
+  tokenEndpoint?: string;
+  expiresAt?: number;
   enabled: boolean;
 }
 
@@ -39,7 +44,7 @@ async function post(
   server: McpServerConfig,
   body: unknown,
   sessionId?: string | null,
-): Promise<{ status: number; json: any; sessionId: string | null; text: string }> {
+): Promise<{ status: number; json: any; sessionId: string | null; text: string; wwwAuth?: string | null }> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
@@ -59,15 +64,16 @@ async function post(
     });
     const newSid = res.headers.get('mcp-session-id') || sessionId || null;
     const ct = res.headers.get('content-type') ?? '';
+    const wwwAuth = res.headers.get('www-authenticate');
 
     if (res.status === 202 || res.status === 204) {
-      return { status: res.status, json: null, sessionId: newSid, text: '' };
+      return { status: res.status, json: null, sessionId: newSid, text: '', wwwAuth };
     }
 
     if (ct.includes('text/event-stream')) {
       const raw = await res.text();
       const json = parseSseJson(raw);
-      return { status: res.status, json, sessionId: newSid, text: raw };
+      return { status: res.status, json, sessionId: newSid, text: raw, wwwAuth };
     }
 
     const text = await res.text();
@@ -77,7 +83,7 @@ async function post(
     } catch {
       json = null;
     }
-    return { status: res.status, json, sessionId: newSid, text };
+    return { status: res.status, json, sessionId: newSid, text, wwwAuth };
   } finally {
     clearTimeout(timer);
   }
@@ -109,7 +115,14 @@ function rpcError(resp: { status: number; json: any; text: string }, what: strin
 
 // ---------- protocol ----------
 
-export async function mcpInitialize(server: McpServerConfig): Promise<{ ok: boolean; info?: string; error?: string; sessionId?: string | null }> {
+export async function mcpInitialize(server: McpServerConfig): Promise<{
+  ok: boolean;
+  info?: string;
+  error?: string;
+  sessionId?: string | null;
+  status?: number;
+  wwwAuth?: string | null;
+}> {
   try {
     const resp = await post(server, {
       jsonrpc: '2.0',
@@ -121,8 +134,11 @@ export async function mcpInitialize(server: McpServerConfig): Promise<{ ok: bool
         clientInfo: { name: 'alter Codex', version: '2.0.0' },
       },
     });
-    if (resp.status >= 400) return { ok: false, error: rpcError(resp, 'initialize') };
-    if (resp.json?.error) return { ok: false, error: rpcError(resp, 'initialize') };
+    if (resp.status === 401 || resp.status === 403) {
+      return { ok: false, error: 'sign-in required', status: resp.status, wwwAuth: resp.wwwAuth };
+    }
+    if (resp.status >= 400) return { ok: false, error: rpcError(resp, 'initialize'), status: resp.status, wwwAuth: resp.wwwAuth };
+    if (resp.json?.error) return { ok: false, error: rpcError(resp, 'initialize'), status: resp.status, wwwAuth: resp.wwwAuth };
 
     // initialized notification (best-effort — some stateless servers 202/ignore it)
     try {

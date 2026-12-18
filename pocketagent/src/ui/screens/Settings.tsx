@@ -7,7 +7,19 @@ import { File } from 'expo-file-system';
 import { StorageAccessFramework } from 'expo-file-system/legacy';
 import { shortModel } from '../../engine/types';
 import { mcpInitialize, mcpListTools, mcpInvalidate, type McpServerConfig } from '../../engine/mcp';
-import { GITHUB_MCP_SCOPES, pollGitHubDeviceFlow, startGitHubDeviceFlow, type DeviceSession } from '../../engine/oauth';
+import {
+  buildAuthorizeUrl,
+  devicePoll,
+  deviceStart,
+  discoverAuth,
+  exchangeCode,
+  pkcePair,
+  randomString,
+  registerClient,
+  refreshTokenCall,
+  type AsMetadata,
+  type DeviceSession,
+} from '../../engine/mcpAuth';
 import { clearSessionApprovals, validateKey } from '../../store/runner';
 import { useSettings } from '../../store/settings';
 import { useSessions } from '../../store/sessions';
@@ -35,84 +47,184 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
   const [keyState, setKeyState] = useState<'idle' | 'checking' | 'ok' | 'bad'>('idle');
   const [mcpForm, setMcpForm] = useState({ name: '', url: '', auth: '' });
   const [mcpStatus, setMcpStatus] = useState<Record<string, { busy?: boolean; msg?: string; ok?: boolean }>>({});
-  const [ghDevice, setGhDevice] = useState<DeviceSession | null>(null);
-  const [ghMsg, setGhMsg] = useState<{ text: string; ok?: boolean } | null>(null);
-  const ghTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [auth, setAuth] = useState<{
+    serverId: string;
+    serverName: string;
+    phase: 'device' | 'code';
+    userCode?: string;
+    verificationUri?: string;
+    msg?: string;
+    ok?: boolean;
+  } | null>(null);
+  const authRef = useRef<{
+    serverId: string;
+    verifier?: string;
+    state?: string;
+    meta: AsMetadata;
+    clientId: string;
+  } | null>(null);
+  const authTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [dataMsg, setDataMsg] = useState<string | null>(null);
 
-  // ---- MCP presets (one-tap, no fields) ----
-  const addMcpPreset = async (kind: 'github' | 'context7') => {
-    const def =
-      kind === 'github'
-        ? { name: 'GitHub', url: 'https://api.githubcopilot.com/mcp/' }
-        : { name: 'Context7', url: 'https://mcp.context7.com/mcp' };
+  // ---- MCP preset (one-tap) ----
+  const addMcpPreset = async (kind: 'context7') => {
+    const def = { name: 'Context7', url: 'https://mcp.context7.com/mcp' };
     const existing = s.mcpServers.find((x) => x.url === def.url);
     if (existing) {
       await testMcp(existing);
       return;
     }
-    const srv: McpServerConfig = { id: `${kind}-${Date.now().toString(36)}`, ...def, enabled: true };
+    const srv: McpServerConfig = { id: `ctx7-${Date.now().toString(36)}`, ...def, enabled: true };
     s.set({ mcpServers: [...s.mcpServers, srv] });
     await testMcp(srv);
   };
 
-  // ---- GitHub device-flow sign-in (no token pasting) ----
-  const startGhSignIn = async () => {
-    if (ghTimer.current) clearTimeout(ghTimer.current);
-    const start = await startGitHubDeviceFlow(s.githubClientId, GITHUB_MCP_SCOPES);
-    if (!start.ok || !start.data) {
-      setGhMsg({ text: start.error ?? 'Could not start device flow.', ok: false });
+  // ---- attach an OAuth token to a server and verify tools ----
+  const attachToken = async (serverId: string, token: string, extra?: { refreshToken?: string; expiresIn?: number; tokenEndpoint?: string; clientId?: string }) => {
+    const st = useSettings.getState();
+    const servers = st.mcpServers.map((x) =>
+      x.id === serverId
+        ? {
+            ...x,
+            auth: `Bearer ${token}`,
+            refreshToken: extra?.refreshToken ?? x.refreshToken,
+            tokenEndpoint: extra?.tokenEndpoint ?? x.tokenEndpoint,
+            clientId: extra?.clientId ?? x.clientId,
+            expiresAt: extra?.expiresIn ? Date.now() + extra.expiresIn * 1000 : x.expiresAt,
+          }
+        : x,
+    );
+    st.set({ mcpServers: servers });
+    mcpInvalidate(serverId);
+    const srv = servers.find((x) => x.id === serverId)!;
+    const listed = await mcpListTools(srv, true);
+    setMcpStatus((m) => ({
+      ...m,
+      [serverId]: listed.ok
+        ? { msg: `signed in · ${listed.tools.length} tools`, ok: true }
+        : { msg: listed.error ?? 'signed in, but tools/list failed', ok: false },
+    }));
+    setAuth(null);
+    if (authTimer.current) clearTimeout(authTimer.current);
+    authRef.current = null;
+    setAuth({ serverId, serverName: srv.name, phase: 'device', ok: true, msg: listed.ok ? `Connected — ${listed.tools.length} tools.` : (listed.error ?? 'Connected.') });
+    setTimeout(() => setAuth((a) => (a?.ok ? null : a)), 4000);
+  };
+
+  // ---- Claude-style auto sign-in for ANY custom MCP server ----
+  const signInFlow = async (srv: McpServerConfig, wwwAuth?: string | null) => {
+    setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: 'Discovering sign-in…' });
+    const disc = await discoverAuth(srv.url, wwwAuth);
+    if (!disc.ok || !disc.meta) {
+      setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: disc.error ?? 'Sign-in discovery failed.', ok: false });
       return;
     }
-    const session = start.data;
-    setGhDevice(session);
-    setGhMsg({ text: `Waiting for approval of code ${session.user_code}…` });
-    let intervalMs = session.interval * 1000;
-    const deadline = Date.now() + session.expires_in * 1000;
-    const tick = async () => {
-      if (Date.now() > deadline) {
-        setGhMsg({ text: 'Device code expired — start again.', ok: false });
-        setGhDevice(null);
+    const meta = disc.meta;
+
+    // register a public client automatically (no id/secret entered by user)
+    let clientId: string | undefined;
+    if (meta.registration_endpoint) {
+      const reg = await registerClient(meta);
+      if (reg.ok) clientId = reg.clientId;
+      else if (!meta.device_authorization_endpoint && !meta.authorization_endpoint) {
+        setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: reg.error, ok: false });
         return;
       }
-      const r = await pollGitHubDeviceFlow(session);
-      if (r.status === 'pending') {
-        ghTimer.current = setTimeout(tick, intervalMs);
+    }
+
+    // 1) device flow preferred — a code on screen, sign in on any browser
+    if (meta.device_authorization_endpoint && clientId) {
+      const start = await deviceStart(meta, clientId);
+      if (!start.ok || !start.data) {
+        setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: start.error ?? 'Could not start sign-in.', ok: false });
         return;
       }
-      if (r.status === 'slow_down') {
-        intervalMs = r.interval * 1000;
-        ghTimer.current = setTimeout(tick, intervalMs);
-        return;
-      }
-      if (r.status === 'ok') {
-        const st = useSettings.getState();
-        const servers = [...st.mcpServers];
-        let target = servers.find((x) => x.url.includes('api.githubcopilot.com'));
-        if (!target) {
-          target = { id: 'github', name: 'GitHub', url: 'https://api.githubcopilot.com/mcp/', enabled: true };
-          servers.push(target);
+      const session = start.data;
+      authRef.current = { serverId: srv.id, meta, clientId };
+      setAuth({ serverId: srv.id, serverName: srv.name, phase: 'device', userCode: session.user_code, verificationUri: session.verification_uri, msg: `Waiting for approval…` });
+      let intervalMs = session.interval * 1000;
+      const tick = async () => {
+        if (Date.now() > session.expiresAt) {
+          setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: 'Sign-in code expired — tap the server again.', ok: false });
+          authRef.current = null;
+          return;
         }
-        const idx = servers.indexOf(target);
-        servers[idx] = { ...target, auth: `Bearer ${r.token}` };
-        st.set({ mcpServers: servers });
-        setGhDevice(null);
-        setGhMsg({ text: 'Signed in — connecting…', ok: true });
-        mcpInvalidate(servers[idx].id);
-        const listed = await mcpListTools(servers[idx], true);
-        setMcpStatus((m) => ({
-          ...m,
-          [servers[idx].id]: listed.ok
-            ? { msg: `signed in · ${listed.tools.length} tools`, ok: true }
-            : { msg: listed.error ?? 'connected but tools/list failed', ok: false },
-        }));
-        setGhMsg(listed.ok ? { text: `GitHub connected — ${listed.tools.length} tools.`, ok: true } : { text: listed.error ?? 'Connected, but tools/list failed.', ok: false });
+        const r = await devicePoll(meta, session);
+        if (r.status === 'pending') {
+          authTimer.current = setTimeout(tick, intervalMs);
+          return;
+        }
+        if (r.status === 'slow_down') {
+          intervalMs = r.interval * 1000;
+          authTimer.current = setTimeout(tick, intervalMs);
+          return;
+        }
+        if (r.status === 'ok') {
+          await attachToken(srv.id, r.token, { refreshToken: r.refreshToken, expiresIn: r.expiresIn, tokenEndpoint: meta.token_endpoint, clientId });
+          return;
+        }
+        setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: r.error, ok: false });
+        authRef.current = null;
+      };
+      authTimer.current = setTimeout(tick, intervalMs);
+      return;
+    }
+
+    // 2) authorization code + PKCE — opens the browser directly
+    if (meta.authorization_endpoint && clientId) {
+      const { verifier, challenge } = pkcePair();
+      const state = randomString(16);
+      authRef.current = { serverId: srv.id, verifier, state, meta, clientId };
+      const url = buildAuthorizeUrl(meta, clientId, challenge, state);
+      setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: 'Complete sign-in in your browser…' });
+      try {
+        await Linking.openURL(url);
+      } catch {
+        setAuth({ serverId: srv.id, serverName: srv.name, phase: 'code', msg: 'Could not open the browser.', ok: false });
+      }
+      return;
+    }
+
+    setAuth({
+      serverId: srv.id,
+      serverName: srv.name,
+      phase: 'code',
+      msg: 'This server needs sign-in but does not offer automatic login (no registration/device flow). Paste an Authorization header below instead.',
+      ok: false,
+    });
+  };
+
+  // catch altercodex://oauth/callback (PKCE redirect)
+  const handleCallback = async (url: string) => {
+    const pending = authRef.current;
+    if (!pending || !url.startsWith('altercodex://oauth')) return;
+    try {
+      const q = url.split('?')[1] ?? '';
+      const params = new URLSearchParams(q);
+      const code = params.get('code');
+      const state = params.get('state');
+      const err = params.get('error');
+      if (err) {
+        setAuth({ serverId: pending.serverId, serverName: '', phase: 'code', msg: params.get('error_description') ?? err, ok: false });
+        authRef.current = null;
         return;
       }
-      setGhMsg({ text: r.error, ok: false });
-      setGhDevice(null);
-    };
-    ghTimer.current = setTimeout(tick, intervalMs);
+      if (!code || !state || state !== pending.state || !pending.verifier) {
+        setAuth({ serverId: pending.serverId, serverName: '', phase: 'code', msg: 'Sign-in callback mismatched — try again.', ok: false });
+        authRef.current = null;
+        return;
+      }
+      setAuth({ serverId: pending.serverId, serverName: '', phase: 'code', msg: 'Completing sign-in…' });
+      const ex = await exchangeCode(pending.meta, pending.clientId, code, pending.verifier);
+      if (!ex.ok || !ex.token) {
+        setAuth({ serverId: pending.serverId, serverName: '', phase: 'code', msg: ex.error ?? 'Token exchange failed.', ok: false });
+        authRef.current = null;
+        return;
+      }
+      await attachToken(pending.serverId, ex.token, { refreshToken: ex.refreshToken, expiresIn: ex.expiresIn, tokenEndpoint: pending.meta.token_endpoint, clientId: pending.clientId });
+    } catch (e: any) {
+      setAuth({ serverId: pending?.serverId ?? '', serverName: '', phase: 'code', msg: e?.message ?? String(e), ok: false });
+    }
   };
 
   // ---- Data backup: export to / import from device storage (Android SAF) ----
@@ -209,7 +321,24 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
   const testMcp = async (srv: McpServerConfig) => {
     setMcpStatus((m) => ({ ...m, [srv.id]: { busy: true, msg: 'connecting…' } }));
     mcpInvalidate(srv.id);
-    const init = await mcpInitialize(srv);
+    let init = await mcpInitialize(srv);
+    if (!init.ok && (init.status === 401 || init.status === 403)) {
+      // stored refresh token first (silent), then the auto sign-in flow
+      if (srv.refreshToken && srv.tokenEndpoint && srv.clientId) {
+        const refreshed = await refreshTokenCall({ token_endpoint: srv.tokenEndpoint }, srv.clientId, srv.refreshToken);
+        if (refreshed.ok && refreshed.token) {
+          await attachToken(srv.id, refreshed.token, {
+            refreshToken: refreshed.refreshToken ?? srv.refreshToken,
+            expiresIn: refreshed.expiresIn,
+            tokenEndpoint: srv.tokenEndpoint,
+            clientId: srv.clientId,
+          });
+          return;
+        }
+      }
+      await signInFlow(srv, init.wwwAuth);
+      return;
+    }
     if (!init.ok) {
       setMcpStatus((m) => ({ ...m, [srv.id]: { msg: init.error ?? 'failed', ok: false } }));
       return;
@@ -366,10 +495,6 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
 
           {/* one-tap presets */}
           <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
-            <Pressable onPress={() => addMcpPreset('github')} style={[styles.presetBtn, { borderColor: p.accent }]}>
-              <Icon name="logo-github" size={14} color={p.accent} />
-              <Text style={{ color: p.accent, fontSize: 12.5, fontWeight: '700' }}>GitHub</Text>
-            </Pressable>
             <Pressable onPress={() => addMcpPreset('context7')} style={[styles.presetBtn, { borderColor: p.accent }]}>
               <Icon name="library" size={14} color={p.accent} />
               <Text style={{ color: p.accent, fontSize: 12.5, fontWeight: '700' }}>Context7 docs</Text>
@@ -380,102 +505,63 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
             </View>
           </View>
 
-          {/* GitHub sign-in — Claude-style, no token pasting */}
+          {/* Automatic sign-in — Claude custom-connector style: paste a URL,
+              the app discovers OAuth and signs you in. No tokens, ever. */}
           <View style={[styles.mcpCard, { borderColor: p.glassBorder, backgroundColor: p.glassTint }]}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
               <View style={[styles.mcpIcon, { backgroundColor: p.accentSoft }]}>
-                <Icon name="logo-github" size={15} color={p.accent} />
+                <Icon name="key" size={15} color={p.accent} />
               </View>
               <View style={{ flex: 1 }}>
-                <Text style={{ color: p.text, fontWeight: '700', fontSize: 14 }}>Sign in with GitHub</Text>
-                <Text style={{ color: p.faint, fontSize: 11.5 }}>
-                  device-code flow · no PAT, no secret · MCP + future cloud backup
+                <Text style={{ color: p.text, fontWeight: '700', fontSize: 14 }}>Automatic sign-in</Text>
+                <Text style={{ color: p.sub, fontSize: 12, lineHeight: 16, marginTop: 3 }}>
+                  Add any MCP URL below — if the server requires login, the app opens the
+                  sign-in (browser or a code you approve anywhere) by itself. No token,
+                  client id or secret is ever entered.
                 </Text>
               </View>
             </View>
 
-            {!s.githubClientId ? (
-              <>
-                <Text style={{ color: p.sub, fontSize: 11.5, lineHeight: 16.5, marginTop: 9 }}>
-                  One-time setup: create a free OAuth App and paste its{' '}
-                  <Text style={{ color: p.accent, fontWeight: '700' }}>Client ID</Text> (public — it is not a token or
-                  secret). Callback URL can be any valid URL.
-                </Text>
-                <View style={{ flexDirection: 'row', gap: 7, marginTop: 9 }}>
-                  <Pressable
-                    onPress={() =>
-                      Linking.openURL(
-                        'https://github.com/settings/developers/new?name=alter-codex&homepage=https://github.com&callback_url=https://example.com/callback',
-                      )
-                    }
-                    style={[styles.smallBtn, { borderColor: p.accent }]}
-                  >
-                    <Icon name="open-outline" size={12} color={p.accent} />
-                    <Text style={{ color: p.accent, fontSize: 12, fontWeight: '700' }}>Create OAuth App</Text>
-                  </Pressable>
-                </View>
-                <TextInput
-                  value={s.githubClientId}
-                  onChangeText={(v) => s.set({ githubClientId: v.trim() })}
-                  placeholder="Client ID — e.g. Iv1.a1b2c3d4e5f6g7h8"
-                  placeholderTextColor={p.faint}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  style={[styles.input, { color: p.text, backgroundColor: p.code, borderColor: p.glassBorder }]}
-                />
-              </>
-            ) : null}
-
-            {s.githubClientId && !ghDevice && (
-              <Pressable
-                onPress={startGhSignIn}
-                disabled={!!ghMsg && ghMsg.text.includes('Waiting')}
-                style={[styles.saveBtn, { backgroundColor: p.accent, marginTop: 8, opacity: ghMsg?.text.includes('Waiting') ? 0.6 : 1 }]}
-              >
-                <Icon name="log-in" size={15} color="#fff" />
-                <Text style={{ color: '#fff', fontWeight: '700', fontSize: 13.5 }}>
-                  {ghMsg?.text.includes('Waiting') ? 'Waiting for browser…' : 'Sign in with GitHub'}
-                </Text>
-              </Pressable>
-            )}
-
-            {ghDevice && (
-              <View style={{ alignItems: 'center', marginTop: 10 }}>
-                <Text style={{ color: p.faint, fontSize: 11.5 }}>On any device, open</Text>
-                <Text style={{ color: p.text, fontSize: 13, fontWeight: '700', marginTop: 2 }}>
-                  github.com/login/device
-                </Text>
-                <View style={[styles.codeBox, { borderColor: p.accent, backgroundColor: p.code }]}>
-                  <Text style={{ color: p.accent, fontSize: 30, fontWeight: '800', letterSpacing: 3, fontFamily: mono }}>
-                    {ghDevice.user_code}
+            {auth && (
+              <View style={{ marginTop: 10, borderTopWidth: 1, borderTopColor: p.glassBorder, paddingTop: 10 }}>
+                {auth.phase === 'device' && auth.userCode && !auth.ok && (
+                  <>
+                    <Text style={{ color: p.sub, fontSize: 12, marginBottom: 7 }}>
+                      Sign in to {auth.serverName} — enter this code:
+                    </Text>
+                    <View style={[styles.codeBox, { borderColor: p.glassBorder }]}>
+                      <Text style={{ color: p.text, fontFamily: mono, fontSize: 19, fontWeight: '700', letterSpacing: 2 }}>
+                        {auth.userCode}
+                      </Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 9 }}>
+                      <Pressable
+                        onPress={() => {
+                          if (auth.verificationUri) Linking.openURL(auth.verificationUri).catch(() => {});
+                        }}
+                        style={[styles.smallBtn, { borderColor: p.glassBorder, backgroundColor: p.glassTint }]}
+                      >
+                        <Text style={{ color: p.accent, fontSize: 12, fontWeight: '700' }}>Open browser</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => {
+                          if (authTimer.current) clearTimeout(authTimer.current);
+                          authRef.current = null;
+                          setAuth(null);
+                        }}
+                        style={[styles.smallBtn, { borderColor: p.glassBorder }]}
+                      >
+                        <Text style={{ color: p.sub, fontSize: 12, fontWeight: '700' }}>Cancel</Text>
+                      </Pressable>
+                    </View>
+                  </>
+                )}
+                {auth.msg && (
+                  <Text style={{ color: auth.ok ? p.green : p.red, fontSize: 12, marginTop: 7 }} numberOfLines={4}>
+                    {auth.msg}
                   </Text>
-                </View>
-                <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
-                  <Pressable
-                    onPress={() => Linking.openURL(ghDevice.verification_uri)}
-                    style={[styles.smallBtn, { borderColor: p.accent }]}
-                  >
-                    <Icon name="open-outline" size={12} color={p.accent} />
-                    <Text style={{ color: p.accent, fontSize: 12, fontWeight: '700' }}>Open browser</Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => {
-                      if (ghTimer.current) clearTimeout(ghTimer.current);
-                      setGhDevice(null);
-                      setGhMsg({ text: 'Sign-in cancelled.', ok: false });
-                    }}
-                    style={[styles.smallBtn, { borderColor: p.glassBorder }]}
-                  >
-                    <Text style={{ color: p.sub, fontSize: 12, fontWeight: '700' }}>Cancel</Text>
-                  </Pressable>
-                </View>
+                )}
               </View>
-            )}
-
-            {ghMsg && (
-              <Text style={{ color: ghMsg.ok ? p.green : p.red, fontSize: 12, marginTop: 9 }} numberOfLines={3}>
-                {ghMsg.text}
-              </Text>
             )}
           </View>
 

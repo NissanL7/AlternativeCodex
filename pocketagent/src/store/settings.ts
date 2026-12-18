@@ -27,7 +27,6 @@ interface SettingsState {
   permissionDefaults: Record<string, Effect>;
   mcpServers: McpServerConfig[];
   /** Public client id of the OAuth App used for GitHub device-flow sign-in (not a token). */
-  githubClientId: string;
   onboarded: boolean;
 
   set(p: Partial<SettingsState>): void;
@@ -47,7 +46,6 @@ const defaults: Omit<SettingsState, 'set' | 'reset'> = {
   keyValidated: false,
   permissionDefaults: {},
   mcpServers: [],
-  githubClientId: '',
   onboarded: false,
 };
 

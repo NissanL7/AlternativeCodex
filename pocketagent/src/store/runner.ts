@@ -169,7 +169,11 @@ export async function sendMessage(sessionId: string, text: string): Promise<void
 
   addItem(sessionId, { kind: 'user', id: uid(), text: trimmed, at: Date.now() });
   if (session.items.filter((i) => i.kind === 'user').length <= 1) {
-    sessionPatch(sessionId, { title: trimmed.replace(/\s+/g, ' ').slice(0, 42) + (trimmed.length > 42 ? '…' : '') });
+    const title = trimmed.replace(/\s+/g, ' ').slice(0, 42) + (trimmed.length > 42 ? '…' : '');
+    sessionPatch(sessionId, { title });
+    // keep the session's storage folder name in sync with the title
+    const wss = useWorkspace.getState();
+    if (wss.projects[session.projectId]) wss.renameProject(session.projectId, title);
   }
 
   await runTurn(sessionId);
@@ -466,7 +470,9 @@ async function runSubagent(parent: Session, prompt: string, description: string)
 export function createSession(): string {
   const ws = useWorkspace.getState();
   const settings = useSettings.getState();
-  return useSessions.getState().create(ws.activeId, settings.defaultModel, settings.defaultMode);
+  // separate storage per session: each session owns its workspace project
+  const pid = ws.createProject('session');
+  return useSessions.getState().create(pid, settings.defaultModel, settings.defaultMode);
 }
 
 export function setSessionMode(sessionId: string, mode: Mode) {

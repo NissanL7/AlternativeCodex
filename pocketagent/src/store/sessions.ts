@@ -5,6 +5,7 @@ import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import type { Effect } from '../engine/permissions';
 import type { Mode, ToolCall } from '../engine/types';
+import { useWorkspace } from './workspaceStore';
 
 export type Item =
   | { kind: 'user'; id: string; text: string; at: number }
@@ -99,18 +100,38 @@ export const useSessions = create<SessionsState>()(
         return id;
       },
 
-      remove: (id) =>
+      remove: (id) => {
+        const victim = useSessions.getState().sessions[id];
         set((s) => {
           const sessions = { ...s.sessions };
           delete sessions[id];
           return { sessions, order: s.order.filter((x) => x !== id) };
-        }),
+        });
+        // drop the session's private workspace when nothing references it anymore
+        if (victim) {
+          const wss = useWorkspace.getState();
+          const stillUsed = Object.values(useSessions.getState().sessions).some(
+            (x) => x.projectId === victim.projectId,
+          );
+          if (!stillUsed && victim.projectId !== 'p-default' && wss.projects[victim.projectId]) {
+            wss.removeProject(victim.projectId);
+          }
+        }
+      },
 
       fork: (id) => {
         const src = useSessions.getState().sessions[id];
         if (!src) return undefined;
         const nid = uid('s');
         const now = Date.now();
+        // fork = separate storage too: clone the workspace project
+        const wss = useWorkspace.getState();
+        const proj = wss.projects[src.projectId];
+        let pid = src.projectId;
+        if (proj) {
+          pid = wss.createProject(proj.name + ' (fork)');
+          wss.updateWS(pid, JSON.parse(JSON.stringify(proj.ws)));
+        }
         set((s) => ({
           sessions: {
             ...s.sessions,
@@ -118,6 +139,7 @@ export const useSessions = create<SessionsState>()(
               ...src,
               id: nid,
               title: src.title + ' (fork)',
+              projectId: pid,
               items: JSON.parse(JSON.stringify(src.items)),
               overrides: { ...src.overrides },
               createdAt: now,
