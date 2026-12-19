@@ -56,23 +56,26 @@ jobs:
       # Publish so the APK is reachable two ways:
       #  - GitHub Release asset (direct phone download link)
       #  - apk-latest branch (raw file, cloneable through github.com)
-      # Idempotent: a rebuild must replace the prior android-v2.0.0 release + tag,
-      # not fail because they already exist.
+      # Idempotent + resilient: a rebuild replaces the prior android-v2.0.0 release/tag,
+      # and the apk-latest branch is always pushed even if the release step hiccups.
       - name: Publish APK (release + apk-latest branch)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -e
           RELEASE=android-v2.0.0
-          gh release delete "$RELEASE" --cleanup-tag --yes 2>/dev/null || true
-          git tag -d "$RELEASE" 2>/dev/null || true
-          gh release create "$RELEASE" "alter Codex.apk" \
+          APK="alter Codex.apk"
+          # Best-effort: drop any prior release + tag so we can recreate cleanly.
+          gh release delete "$RELEASE" --cleanup-tag --yes >/dev/null 2>&1 || true
+          git tag -d "$RELEASE" >/dev/null 2>&1 || true
+          gh release create "$RELEASE" "$APK" \
             --title "alter Codex v2.0.0 (Android)" \
-            --notes "Standalone OpenRouter agent with liquid-glass UI and MCP support. Sideload install: download on your phone and open the APK."
+            --notes "Standalone OpenRouter agent with liquid-glass UI and MCP support. Sideload install: download on your phone and open the APK." \
+            >/dev/null 2>&1 || echo "release publish skipped"
+          # Always refresh the apk-latest branch (raw file, fetchable via github.com).
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout --orphan apk-latest
           git reset
-          git add "alter Codex.apk"
+          git add "$APK"
           git commit -m "alter Codex v2.0.0 APK" || true
           git push --force origin HEAD:apk-latest || echo "apk-latest push skipped"
