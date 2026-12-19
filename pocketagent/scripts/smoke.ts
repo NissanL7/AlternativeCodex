@@ -6,7 +6,27 @@
 import { runLoop } from '../src/engine/agent';
 import { Workspace, lineDiff, normalizePath } from '../src/engine/workspace';
 import { effectiveEffect, modeDecision, toolsForMode, type PermissionState } from '../src/engine/permissions';
-import { collectMcpTools, executeMcpTool, mcpInitialize, mcpListTools, type McpServerConfig } from '../src/engine/mcp';
+import { collectMcpTools, executeMcpTool, mcpInitialize, mcpListTools, mcpCacheSnapshot, type McpServerConfig } from '../src/engine/mcp';
+import {
+  listConnectors,
+  registerConnector,
+  removeConnector,
+  enableConnector,
+  disableConnector,
+  defaultConnector,
+  selectedConnector,
+  setDefaultConnector,
+  probeConnector,
+  connectConnector,
+  connectAllEnabled,
+  finalizeConnector,
+  finalizeAllConnectors,
+  getActiveConnector,
+  activeConnectorIds,
+  connectorDataDir,
+  readConnectorData,
+  writeConnectorData,
+} from '../src/engine/connectors';
 import { TOOLS, executeTool, type ToolCtx } from '../src/engine/tools';
 import { buildSystemPrompt } from '../src/engine/prompt';
 import { allSkills } from '../src/engine/skills';
@@ -1028,6 +1048,130 @@ console.log('\n[19] Custom-provider member outside cloud catalog');
   assert(team.some((i: any) => i.model === 'local/llama-3'), 'local model contributed (not skipped)');
   assert(FakeXHR.sentUrls.some((u) => u.includes('localhost:1234')), 'local member routed to its own baseUrl');
   useSessions.getState().remove(id);
+}
+
+// ---------- 20. connector framework: manifest + passive availability ----------
+console.log('\n[20] Connector framework — manifest + passive availability');
+{
+  const origFetch = (globalThis as any).fetch;
+  let calls = 0;
+  (globalThis as any).fetch = async (_url: string, init: any) => {
+    calls++;
+    const body = JSON.parse(init.body);
+    if (body.method === 'initialize')
+      return { status: 200, headers: { get: (h: string) => (h.toLowerCase() === 'mcp-session-id' ? 'sess-42' : h.toLowerCase() === 'content-type' ? 'application/json' : null) }, text: async () => JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'MockMCP', version: '9.9.0' } } }) };
+    if (body.method === 'notifications/initialized') return { status: 202, headers: { get: () => null }, text: async () => '' };
+    if (body.method === 'tools/list')
+      return { status: 200, headers: { get: (h: string) => (h.toLowerCase() === 'content-type' ? 'text/event-stream' : null) }, text: async () => `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { tools: [{ name: 'search_docs', description: 'search', inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] } }] } })}\n\n` };
+    if (body.method === 'tools/call') return { status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'OK' }] } }) };
+    throw new Error('unexpected ' + body.method);
+  };
+
+  const srv: McpServerConfig = { id: 'm1', name: 'docs', url: 'https://example.test/mcp', enabled: true, description: 'Documentation search', kind: 'mcp', default: true };
+
+  // passive listing of an UNprobed connector must NOT touch the network
+  calls = 0;
+  const unprobed: McpServerConfig = { id: 'm-unprobed', name: 'ghost', url: 'https://x.test/mcp', enabled: true };
+  const passive = listConnectors([unprobed]);
+  assert(passive.length === 1 && passive[0].available === undefined, 'unprobed connector shows no availability (passive, no network)');
+  assert(calls === 0, 'passive listing made zero network calls');
+
+  // active probe populates the cache + exposes availability
+  const probe = await probeConnector(srv, true);
+  assert(probe.available && probe.toolCount === 1, 'probe reports available with 1 tool');
+
+  const listed = listConnectors([srv])[0];
+  assert(listed.available === true, 'manifest lists connector as available after probe');
+  assert(listed.toolCount === 1, 'toolCount surfaced');
+  assert(listed.description === 'Documentation search', 'manifest description carried');
+  assert(listed.dataDir === 'connector-data/m1/', 'isolated data dir derived from id');
+
+  (globalThis as any).fetch = origFetch;
+}
+
+// ---------- 21. enable/disable + selection registry ----------
+console.log('\n[21] Connector framework — enable/disable + selection registry');
+{
+  let servers: McpServerConfig[] = [
+    { id: 'a', name: 'A', url: 'https://a/mcp', enabled: true, default: true },
+    { id: 'b', name: 'B', url: 'https://b/mcp', enabled: false },
+    { id: 'c', name: 'C', url: 'https://c/mcp', enabled: true, kind: 'platform' },
+  ];
+  servers = enableConnector(servers, 'b');
+  assert(servers.find((s) => s.id === 'b')!.enabled === true, 'enableConnector turns b on');
+  servers = disableConnector(servers, 'a');
+  assert(servers.find((s) => s.id === 'a')!.enabled === false, 'disableConnector turns a off');
+  assert(defaultConnector(servers)?.id === 'b', 'defaultConnector falls back to first enabled when default is off');
+  assert(selectedConnector(servers, 'platform')?.id === 'c', 'selectedConnector picks by kind');
+  servers = enableConnector(servers, 'a'); // bring a back before selecting it as default
+  servers = setDefaultConnector(servers, 'a');
+  assert(servers.find((s) => s.id === 'a')!.default === true && servers.find((s) => s.id === 'b')!.default === false, 'setDefaultConnector is exclusive');
+  assert(defaultConnector(servers)?.id === 'a', 'defaultConnector now a');
+  const before = servers.length;
+  servers = registerConnector(servers, { id: 'a', name: 'dup', url: 'https://dup/mcp', enabled: true });
+  assert(servers.length === before, 'registerConnector rejects duplicate id');
+  servers = registerConnector(servers, { name: 'D', url: 'https://d/mcp', enabled: true });
+  assert(servers.length === before + 1 && servers[servers.length - 1].id.startsWith('conn-'), 'registerConnector mints a new id');
+  const newId = servers[servers.length - 1].id;
+  servers = removeConnector(servers, newId);
+  assert(servers.length === before, 'removeConnector drops the connector');
+}
+
+// ---------- 22. connect/register + finalize lifecycle ----------
+console.log('\n[22] Connector framework — connect/register + finalize lifecycle');
+{
+  const origFetch = (globalThis as any).fetch;
+  let initCalls = 0;
+  let listCalls = 0;
+  (globalThis as any).fetch = async (_url: string, init: any) => {
+    const body = JSON.parse(init.body);
+    if (body.method === 'initialize') { initCalls++; return { status: 200, headers: { get: (h: string) => (h.toLowerCase() === 'mcp-session-id' ? 'sess-42' : null) }, text: async () => JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'MockMCP', version: '1' } } }) }; }
+    if (body.method === 'notifications/initialized') return { status: 202, headers: { get: () => null }, text: async () => '' };
+    if (body.method === 'tools/list') { listCalls++; return { status: 200, headers: { get: (h: string) => (h.toLowerCase() === 'content-type' ? 'text/event-stream' : null) }, text: async () => `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { tools: [{ name: 't', description: 'd', inputSchema: { type: 'object', properties: {} } }] } })}\n\n` }; }
+    return { status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [] } }) };
+  };
+
+  const srv: McpServerConfig = { id: 'lc1', name: 'L', url: 'https://l/mcp', enabled: true };
+  const off: McpServerConfig = { id: 'lc2', name: 'Off', url: 'https://off/mcp', enabled: false };
+
+  const r = await connectConnector(srv);
+  assert(r.ok && r.sessionId === 'sess-42', 'connectConnector registers and captures session id');
+  assert(getActiveConnector('lc1')?.sessionId === 'sess-42', 'active registry holds the connector');
+  assert(initCalls === 1 && listCalls === 1, 'connect does exactly one handshake + list');
+
+  await connectConnector(srv); // warm cache → idempotent
+  assert(initCalls === 1 && listCalls === 1, 'second connect reuses warm cache (no second handshake)');
+
+  const summary = await connectAllEnabled([srv, off]);
+  assert(summary['lc1'].ok && summary['lc2'] === undefined, 'connectAllEnabled skips disabled connectors');
+
+  finalizeConnector('lc1');
+  assert(getActiveConnector('lc1') === undefined, 'finalizeConnector drops from active registry');
+  assert(mcpCacheSnapshot('lc1') === null, 'finalizeConnector invalidates the tool cache');
+
+  await connectConnector(srv);
+  assert(getActiveConnector('lc1') !== undefined, 'reconnect registers again after finalize');
+  finalizeAllConnectors();
+  assert(activeConnectorIds().length === 0, 'finalizeAllConnectors clears the registry');
+
+  (globalThis as any).fetch = origFetch;
+}
+
+// ---------- 23. per-connector isolated storage ----------
+console.log('\n[23] Connector framework — per-connector isolated storage');
+{
+  const ws = new Workspace();
+  writeConnectorData(ws, 'c1', 'state.json', '{"x":1}');
+  assert(readConnectorData(ws, 'c1', 'state.json') === '{"x":1}', 'write/read connector data round-trips');
+
+  writeConnectorData(ws, 'c1', '../escape.json', 'bad');
+  assert(readConnectorData(ws, 'c1', 'escape.json') === 'bad', 'traversal normalized to connector dir');
+  assert(ws.read('escape.json') === undefined, 'traversal cannot write outside connector-data/<id>/');
+
+  assert(connectorDataDir('weird id!') === 'connector-data/weird_id_/', 'connector id sanitized for storage path');
+
+  writeConnectorData(ws, 'c2', 'state.json', '{"y":2}');
+  assert(readConnectorData(ws, 'c1', 'state.json') === '{"x":1}' && readConnectorData(ws, 'c2', 'state.json') === '{"y":2}', 'connector store is isolated per id');
 }
 
 console.log(`\n${failed === 0 ? 'ALL PASSED' : 'FAILURES'} — ${passed} passed, ${failed} failed`);

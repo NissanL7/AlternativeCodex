@@ -8,7 +8,7 @@ import * as Sharing from 'expo-sharing';
 import * as FS from 'expo-file-system/legacy';
 import { shortModel } from '../../engine/types';
 import { Workspace } from '../../engine/workspace';
-import { createSession } from '../../store/runner';
+import { createSession, removeSession } from '../../store/runner';
 import { useSessions, type Session } from '../../store/sessions';
 import { useSettings } from '../../store/settings';
 import { useWorkspace } from '../../store/workspaceStore';
@@ -327,7 +327,7 @@ export default function SessionsScreen({ onOpen }: { onOpen(id: string): void })
                 setMenuFor(null);
                 Alert.alert('Delete session?', 'Its private storage is removed too. This cannot be undone.', [
                   { text: 'Cancel', style: 'cancel' },
-                  { text: 'Delete', style: 'destructive', onPress: () => remove(id) },
+                  { text: 'Delete', style: 'destructive', onPress: () => removeSession(id) },
                 ]);
               }}
             />

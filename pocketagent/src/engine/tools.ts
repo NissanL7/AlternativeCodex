@@ -2,6 +2,8 @@
 
 import { Workspace, normalizePath, type WSData } from './workspace';
 import { allSkills, findSkill } from './skills';
+import { listConnectors } from './connectors';
+import type { McpServerConfig } from './mcp';
 import type { ToolDef } from './types';
 
 export interface ToolCtx {
@@ -13,6 +15,8 @@ export interface ToolCtx {
   webSearchEnabled(): boolean;
   /** Resolve a team contribution by id (full text) — wired by the runner for the lead's read_team tool. */
   teamItem?(id: string): { model: string; phase: string; role?: string; text: string } | null;
+  /** Registered connectors (MCP) so the agent can enumerate them via list_connectors. */
+  connectors?: McpServerConfig[];
 }
 
 export const TOOLS: ToolDef[] = [
@@ -154,6 +158,12 @@ export const TOOLS: ToolDef[] = [
       properties: { id: { type: 'string', description: 'Team contribution id from the condensed brief' } },
       required: ['id'],
     },
+  },
+  {
+    name: 'list_connectors',
+    description:
+      'List registered connectors (external plugin/connector servers) with their name, category, description, enabled state, availability, tool count and isolated storage dir. Use this to discover what external capabilities are wired in before calling connector tools (prefixed mcp__).',
+    parameters: { type: 'object', properties: {} },
   },
 ];
 
@@ -372,6 +382,19 @@ export async function executeTool(name: string, rawArgs: any, ctx: ToolCtx): Pro
           result: ok({ model: item.model, role: item.role ?? 'member', phase: item.phase, text: item.text }),
           changed,
         };
+      }
+      case 'list_connectors': {
+        const conns = listConnectors(ctx.connectors ?? []).map((c) => ({
+          id: c.id,
+          name: c.name,
+          kind: c.kind ?? 'mcp',
+          description: c.description ?? '',
+          enabled: c.enabled,
+          available: c.available ?? null,
+          toolCount: c.toolCount ?? 0,
+          dataDir: c.dataDir,
+        }));
+        return { result: ok(conns), changed };
       }
       default:
         return { result: fail(`Unknown tool: ${name}`), changed };

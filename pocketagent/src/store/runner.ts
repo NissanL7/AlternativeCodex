@@ -6,6 +6,7 @@ import { runLoop, type LoopHooks } from '../engine/agent';
 import { compactMessages } from '../engine/compact';
 import { getKeyInfo, costOf, listModels, modelSupportsTools } from '../engine/orouter';
 import { collectMcpTools, executeMcpTool, isMcpTool } from '../engine/mcp';
+import { connectAllEnabled, finalizeAllConnectors } from '../engine/connectors';
 import type { ORModel } from '../engine/types';
 import { effectiveEffect, toolsForMode } from '../engine/permissions';
 import { allSkills } from '../engine/skills';
@@ -121,7 +122,14 @@ export function clearSessionApprovals(): void {
 export function abortRun() {
   setRun({ abortFlag: true });
   cancelActiveTeam();
+  finalizeAllConnectors(); // release connector sessions on unload (non-blocking)
   abortHandle?.abort();
+}
+
+/** Remove a session and finalize any connectors it had registered (unload path). */
+export function removeSession(id: string): void {
+  finalizeAllConnectors();
+  useSessions.getState().remove(id);
 }
 
 // ---------- helpers ----------
@@ -438,6 +446,8 @@ export async function runTurn(sessionId: string, opts?: { team?: boolean }): Pro
   const skillList = allSkills(project.ws.files);
   // MCP: discover tools from enabled servers (cached, failures degrade to skip)
   const mcpTools = settings.mcpServers.length ? await collectMcpTools(settings.mcpServers) : [];
+  // Connector lifecycle: register/connect enabled connectors on load (idempotent; reuses warm cache).
+  if (settings.mcpServers.length) await connectAllEnabled(settings.mcpServers);
   const tools = toolsForMode([...TOOLS, ...mcpTools], session.mode);
   let messages = buildTranscript(session.items);
 
@@ -537,6 +547,8 @@ export async function runTurn(sessionId: string, opts?: { team?: boolean }): Pro
       if (!it || it.kind !== 'team') return null;
       return { model: it.model, phase: it.phase, role: it.role, text: it.text };
     },
+    // Connector framework: let the agent enumerate registered connectors via list_connectors.
+    connectors: settings.mcpServers,
   };
 
   const decide = async (tool: string, args: unknown): Promise<Decision> => {

@@ -24,6 +24,12 @@ export interface McpServerConfig {
   tokenEndpoint?: string;
   expiresAt?: number;
   enabled: boolean;
+  /** Manifest: human description (Hermes plugin.yaml `description`). */
+  description?: string;
+  /** Manifest: connector category, e.g. 'mcp' (default), 'platform', 'memory', 'cron'. Mirrors Hermes per-category `provider` selection. */
+  kind?: string;
+  /** Manifest: marks the selected connector for its kind (the `<cat>.provider` choice). */
+  default?: boolean;
 }
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
@@ -199,6 +205,13 @@ export async function mcpListTools(
 
 export function mcpInvalidate(serverId: string) {
   toolsCache.delete(serverId);
+}
+
+/** Passive read of the cached probe result (no network) — used for availability without importing/probing. */
+export function mcpCacheSnapshot(
+  serverId: string,
+): { at: number; tools: McpToolInfo[]; sessionId: string | null; error?: string } | null {
+  return toolsCache.get(serverId) ?? null;
 }
 
 export async function mcpCallTool(
