@@ -12,7 +12,8 @@ import { buildSystemPrompt } from '../src/engine/prompt';
 import { allSkills } from '../src/engine/skills';
 import { buildTranscript, useSessions } from '../src/store/sessions';
 import { useWorkspace } from '../src/store/workspaceStore';
-import { createSession } from '../src/store/runner';
+import { createSession, runTurn, sendMessage } from '../src/store/runner';
+import { useSettings } from '../src/store/settings';
 import { streamChat } from '../src/engine/orouter';
 import {
   buildAuthorizeUrl,
@@ -25,6 +26,17 @@ import {
   sha256Hex,
 } from '../src/engine/mcpAuth';
 import type { Msg } from '../src/engine/types';
+
+// minimal window.localStorage so zustand persist (AsyncStorage) works in Node
+(globalThis as any).window = (globalThis as any).window || {};
+(globalThis as any).window.localStorage = (() => {
+  const m = new Map<string, string>();
+  return {
+    getItem: (k: string) => (m.has(k) ? m.get(k)! : null),
+    setItem: (k: string, v: string) => { m.set(k, String(v)); },
+    removeItem: (k: string) => { m.delete(k); },
+  };
+})();
 
 let passed = 0;
 let failed = 0;
@@ -743,6 +755,74 @@ console.log('\n[13] Per-session storage');
   assert(!!useWorkspace.getState().projects[fsess.projectId], 'fork storage survives');
   useSessions.getState().remove(fid);
   useSessions.getState().remove(id2);
+}
+
+// ---------- 14. multi-model team ("grok bot") ----------
+console.log('\n[14] Multi-model team');
+{
+  // needs a real API config so the agent loop runs
+  useSettings.getState().set({
+    apiKey: 'test-key',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    mcpServers: [],
+    autoCompact: false,
+  });
+
+  const id = createSession();
+  // lead = default model, plus two extra team members (3 total)
+  const lead = useSessions.getState().sessions[id].model;
+  const m2 = 'anthropic/claude-3.5-sonnet';
+  const m3 = 'google/gemini-flash-1.5';
+  useSessions.getState().patch(id, { team: [m2, m3] });
+  const roster = [lead, m2, m3];
+
+  // queue: round 1 work (lead, m2, m3), round 2 review (lead, m2, m3), then lead synthesis
+  const work = (tag: string) => [
+    sse({ choices: [{ delta: { content: tag, role: 'assistant' }, finish_reason: 'stop' }], usage: { prompt_tokens: 40, completion_tokens: 30 } }),
+  ];
+  const review = (tag: string) => [
+    sse({ choices: [{ delta: { content: tag, role: 'assistant' }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 15 } }),
+  ];
+  scripts = [
+    work('LEAD_WORK'),
+    work('M2_WORK'),
+    work('M3_WORK'),
+    review('LEAD_REVIEW'),
+    review('M2_REVIEW'),
+    review('M3_REVIEW'),
+    [sse({ choices: [{ delta: { content: 'FINAL_ANSWER', role: 'assistant' }, finish_reason: 'stop' }], usage: { prompt_tokens: 60, completion_tokens: 25 } })],
+  ];
+
+  FakeXHR.sentBodies = [];
+  await sendMessage(id, 'Build a tiny CLI todo app');
+
+  const sess = useSessions.getState().sessions[id];
+  const team = sess.items.filter((i: any) => i.kind === 'team');
+  assert(team.length === 6, `6 team contributions (3 work + 3 review) (got ${team.length})`);
+  assert(team.filter((i: any) => i.phase === 'work').length === 3, 'three work items');
+  assert(team.filter((i: any) => i.phase === 'review').length === 3, 'three review items');
+  assert(team.some((i: any) => i.model === m2) && team.some((i: any) => i.model === m3), 'both members contributed');
+  assert(team.every((i: any) => i.usage && i.usage.p > 0), 'per-model usage captured');
+
+  const assistant = sess.items.filter((i: any) => i.kind === 'assistant');
+  assert(assistant.length >= 1 && (assistant[assistant.length - 1] as any).text.includes('FINAL_ANSWER'), 'lead synthesized a final answer');
+
+  // usage from the team rounds must be credited to the session
+  assert(sess.usageP > 0 && sess.usageC > 0, `session usage credited (p=${sess.usageP}, c=${sess.usageC})`);
+
+  // the lead turn's request must have seen the team discussion in its transcript
+  const lastBody: any = FakeXHR.sentBodies[FakeXHR.sentBodies.length - 1];
+  const transcript = JSON.stringify(lastBody?.messages ?? []);
+  assert(transcript.includes('LEAD_WORK') && transcript.includes('M3_REVIEW'), 'lead turn sees the team discussion');
+
+  // continue must NOT re-run the team rounds
+  const before = team.length;
+  scripts = [[sse({ choices: [{ delta: { content: 'MORE', role: 'assistant' }, finish_reason: 'stop' }] })]];
+  await runTurn(id);
+  const after = useSessions.getState().sessions[id].items.filter((i: any) => i.kind === 'team').length;
+  assert(after === before, 'continue does not add new team rounds');
+
+  useSessions.getState().remove(id);
 }
 
 console.log(`\n${failed === 0 ? 'ALL PASSED' : 'FAILURES'} — ${passed} passed, ${failed} failed`);

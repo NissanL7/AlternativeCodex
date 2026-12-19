@@ -6,6 +6,7 @@ import {
   ActivityIndicator,
   FlatList,
   KeyboardAvoidingView,
+  Modal,
   ScrollView,
   Platform,
   Pressable,
@@ -16,6 +17,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MODE_LABEL, shortModel, type Mode } from '../../engine/types';
+import { listModels } from '../../engine/orouter';
 import { abortRun, cycleMode, redoLastChange, runTurn, sendMessage, setSessionMode, undoLastChange } from '../../store/runner';
 import { useSessions, type Item } from '../../store/sessions';
 import { useSettings } from '../../store/settings';
@@ -64,6 +66,46 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
   const run = useRunState();
   const [text, setText] = useState('');
   const listRef = useRef<FlatList<Item>>(null);
+  const [teamOpen, setTeamOpen] = useState(false);
+  const [teamSel, setTeamSel] = useState<string[]>([]);
+  const [teamOptions, setTeamOptions] = useState<string[]>([]);
+  const [teamErr, setTeamErr] = useState<string | null>(null);
+  const [teamBusy, setTeamBusy] = useState(false);
+
+  const openTeam = async () => {
+    if (!session) return;
+    setTeamSel(session.team ?? []);
+    setTeamErr(null);
+    setTeamOpen(true);
+    if (!teamOptions.length) {
+      setTeamBusy(true);
+      try {
+        const list = await listModels(useSettings.getState().baseUrl);
+        setTeamOptions(list.map((m) => m.id));
+      } catch {
+        setTeamErr('Could not load your model list — check the API key and connection.');
+      } finally {
+        setTeamBusy(false);
+      }
+    }
+  };
+
+  const toggleTeamModel = (id: string) => {
+    setTeamErr(null);
+    setTeamSel((cur) => {
+      if (cur.includes(id)) return cur.filter((x) => x !== id);
+      if (cur.length >= 2) {
+        setTeamErr('A team has the lead + up to 2 extra models (3 total).');
+        return cur;
+      }
+      return [...cur, id];
+    });
+  };
+
+  const saveTeam = () => {
+    useSessions.getState().patch(sessionId, { team: teamSel.length ? teamSel : undefined });
+    setTeamOpen(false);
+  };
 
   const items = session?.items ?? [];
   const isRunning = run.running && run.sessionId === sessionId;
@@ -195,6 +237,24 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
         );
       case 'tool':
         return <ToolCard item={item} />;
+      case 'team':
+        return (
+          <View style={[styles.teamWrap, { borderColor: p.glassBorder, backgroundColor: p.glassTint }]}>
+            <View style={styles.teamHead}>
+              <View style={[styles.teamDot, { backgroundColor: item.phase === 'work' ? p.accent : p.green }]} />
+              <Text style={{ color: p.text, fontSize: 12, fontWeight: '700', flex: 1 }} numberOfLines={1}>
+                {item.phase === 'work' ? 'working' : 'review'} · {shortModel(item.model)}
+              </Text>
+              {item.usage && (
+                <Text style={{ fontFamily: mono, color: p.faint, fontSize: 10 }}>
+                  ↑{item.usage.p} ↓{item.usage.c}
+                  {item.cost ? ` · $${item.cost.toFixed(5)}` : ''}
+                </Text>
+              )}
+            </View>
+            <Markdown text={item.text} />
+          </View>
+        );
       case 'note':
         return (
           <View style={styles.noteWrap}>
@@ -238,6 +298,15 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
               {shortModel(session.model)}
               <Icon name="chevron-down" size={11} color={p.accent} />
             </Pill>
+            <Pill tone={session.team?.length ? 'ok' : 'neutral'} onPress={openTeam}>
+              <Icon name="people" size={11} color={session.team?.length ? p.green : p.sub} />
+              {session.team?.length ? `Team ×${session.team.length + 1}` : 'Team'}
+            </Pill>
+            {isRunning && run.teamStatus ? (
+              <Pill tone="warn">
+                <Text style={{ color: p.yellow, fontSize: 10.5, fontWeight: '700' }}>{run.teamStatus}</Text>
+              </Pill>
+            ) : null}
             {isRunning ? (
               <Pill tone="danger" onPress={abortRun}>
                 <Icon name="stop" size={10} color={p.red} />
@@ -353,6 +422,104 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
         </View>
       </KeyboardAvoidingView>
 
+      {/* multi-model team picker */}
+      <Modal visible={teamOpen} transparent animationType="fade" onRequestClose={() => setTeamOpen(false)}>
+        <Pressable style={styles.teamBackdrop} onPress={() => setTeamOpen(false)}>
+          <View style={[styles.teamModal, { backgroundColor: p.bg, borderColor: p.glassBorder }]}>
+            <View style={styles.teamModalHead}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: p.text, fontSize: 16, fontWeight: '800' }}>Model team</Text>
+                <Text style={{ color: p.sub, fontSize: 12, lineHeight: 17, marginTop: 4 }}>
+                  Members work the task in parallel, review each other, then the lead synthesizes
+                  the answer with tools. Pick up to 2 extra models.
+                </Text>
+              </View>
+              <Pressable onPress={() => setTeamOpen(false)} hitSlop={10}>
+                <Icon name="close" size={20} color={p.sub} />
+              </Pressable>
+            </View>
+
+            {/* lead row */}
+            <View style={[styles.teamRow, { borderColor: p.glassBorder, backgroundColor: p.glassTint }]}>
+              <Icon name="sparkles" size={15} color={p.accent} />
+              <Text style={{ color: p.text, fontSize: 13.5, fontWeight: '600', flex: 1 }} numberOfLines={1}>
+                {shortModel(session.model)}
+              </Text>
+              <View style={[styles.teamTag, { borderColor: p.accent }]}>
+                <Text style={{ color: p.accent, fontSize: 9.5, fontWeight: '800' }}>LEAD</Text>
+              </View>
+            </View>
+
+            {teamBusy && (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 10 }}>
+                <ActivityIndicator size="small" color={p.accent} />
+                <Text style={{ color: p.sub, fontSize: 12.5 }}>loading models…</Text>
+              </View>
+            )}
+
+            {teamOptions
+              .filter((id) => id !== session.model)
+              .slice(0, 60)
+              .map((id) => {
+                const on = teamSel.includes(id);
+                return (
+                  <Pressable
+                    key={id}
+                    onPress={() => toggleTeamModel(id)}
+                    style={({ pressed }) => [
+                      styles.teamRow,
+                      {
+                        borderColor: on ? p.accent : p.glassBorder,
+                        backgroundColor: on ? p.accentSoft : p.glassTint,
+                        opacity: pressed ? 0.8 : 1,
+                      },
+                    ]}
+                  >
+                    <Icon name={on ? 'checkbox' : 'square-outline'} size={15} color={on ? p.accent : p.sub} />
+                    <Text style={{ color: p.text, fontSize: 13.5, flex: 1 }} numberOfLines={1}>
+                      {shortModel(id)}
+                    </Text>
+                    <Text style={{ fontFamily: mono, color: p.faint, fontSize: 10 }} numberOfLines={1}>
+                      {id}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+
+            {teamErr && (
+              <Text style={{ color: p.red, fontSize: 12, marginTop: 8, lineHeight: 17 }}>{teamErr}</Text>
+            )}
+
+            <View style={{ flexDirection: 'row', gap: 9, marginTop: 14 }}>
+              <Pressable
+                onPress={() => {
+                  setTeamSel([]);
+                  useSessions.getState().patch(sessionId, { team: undefined });
+                  setTeamOpen(false);
+                }}
+                style={({ pressed }) => [
+                  styles.teamBtn,
+                  { borderColor: p.glassBorder, opacity: pressed ? 0.7 : 1 },
+                ]}
+              >
+                <Text style={{ color: p.sub, fontSize: 13, fontWeight: '700' }}>Turn off</Text>
+              </Pressable>
+              <Pressable
+                onPress={saveTeam}
+                style={({ pressed }) => [
+                  styles.teamBtn,
+                  { backgroundColor: p.accent, opacity: pressed ? 0.85 : 1 },
+                ]}
+              >
+                <Text style={{ color: '#fff', fontSize: 13, fontWeight: '800' }}>
+                  {teamSel.length ? `Start team (×${teamSel.length + 1})` : 'Save'}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </Pressable>
+      </Modal>
+
       <ApprovalSheet />
     </View>
   );
@@ -385,6 +552,15 @@ const styles = StyleSheet.create({
   userBubble: { maxWidth: '86%', borderRadius: 18, paddingHorizontal: 14, paddingVertical: 10 },
   userText: { color: '#fff', fontSize: 14.5, lineHeight: 20.5 },
   metaRow: { flexDirection: 'row', gap: 6, marginTop: 6, flexWrap: 'wrap' },
+  teamWrap: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 12, padding: 12, marginVertical: 5 },
+  teamHead: { flexDirection: 'row', alignItems: 'center', gap: 7, marginBottom: 7 },
+  teamDot: { width: 7, height: 7, borderRadius: 4 },
+  teamBackdrop: { flex: 1, backgroundColor: 'rgba(2,5,12,0.6)', justifyContent: 'center', padding: 26 },
+  teamModal: { borderWidth: 1, borderRadius: 18, padding: 16 },
+  teamModalHead: { flexDirection: 'row', alignItems: 'flex-start', gap: 10, marginBottom: 12 },
+  teamRow: { flexDirection: 'row', alignItems: 'center', gap: 10, borderWidth: 1, borderRadius: 11, paddingHorizontal: 12, paddingVertical: 11, marginBottom: 7 },
+  teamTag: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
+  teamBtn: { flex: 1, alignItems: 'center', borderRadius: 12, paddingVertical: 12, borderWidth: 1 },
   noteWrap: { flexDirection: 'row', alignItems: 'center', gap: 7, marginVertical: 7, paddingHorizontal: 18 },
   errContent: { flexDirection: 'row', gap: 9, paddingHorizontal: 12, paddingVertical: 11, alignItems: 'flex-start' },
   emptyIcon: {

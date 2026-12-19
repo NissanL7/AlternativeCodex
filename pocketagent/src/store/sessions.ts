@@ -32,7 +32,19 @@ export type Item =
       ms?: number;
     }
   | { kind: 'note'; id: string; text: string; at: number }
-  | { kind: 'error'; id: string; text: string; at: number };
+  | { kind: 'error'; id: string; text: string; at: number }
+  | {
+      kind: 'team';
+      id: string;
+      /** which model produced this contribution */
+      model: string;
+      /** 'work' = parallel first pass, 'review' = reading the others */
+      phase: 'work' | 'review';
+      text: string;
+      at: number;
+      usage?: { p: number; c: number };
+      cost?: number;
+    };
 
 export interface Session {
   id: string;
@@ -45,6 +57,8 @@ export interface Session {
   usageC: number;
   cost: number;
   compactions: number;
+  /** extra models that join this session as a team (lead = session.model) */
+  team?: string[];
   overrides: Record<string, Effect>;
   createdAt: number;
   updatedAt: number;
@@ -249,6 +263,14 @@ export function buildTranscript(items: Item[]): import('../engine/types').Msg[] 
         tool_call_id: it.callId,
         name: it.name,
         content: it.result ?? JSON.stringify({ ok: false, error: 'not executed' }),
+      });
+    } else if (it.kind === 'team') {
+      // multi-model discussion — visible in the transcript so every later
+      // step (including the lead's final synthesis) sees the whole team talk
+      if (!it.text) continue;
+      raw.push({
+        role: 'assistant',
+        content: `[team ${it.phase === 'work' ? 'working' : 'review'} · ${it.model}]\n${it.text}`,
       });
     }
     // notes/errors are display-only

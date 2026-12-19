@@ -10,6 +10,7 @@ import type { ORModel } from '../engine/types';
 import { effectiveEffect, toolsForMode } from '../engine/permissions';
 import { allSkills } from '../engine/skills';
 import { buildSystemPrompt } from '../engine/prompt';
+import { memberReviewPrompt, memberWorkPrompt, roleForIndex, teamRoster, teamStatusLabel } from '../engine/team';
 import { TOOLS, executeTool, type ToolCtx } from '../engine/tools';
 import { Workspace, type WSData } from '../engine/workspace';
 import type { ApprovalChoice, Decision, Mode, ToolCall } from '../engine/types';
@@ -35,6 +36,8 @@ interface RunState {
   models: ORModel[] | null;
   modelsError: string | null;
   modelsAt: number;
+  /** transient label while the multi-model team is working ("Team · …") */
+  teamStatus?: string;
 }
 
 let runState: RunState = {
@@ -176,11 +179,119 @@ export async function sendMessage(sessionId: string, text: string): Promise<void
     if (wss.projects[session.projectId]) wss.renameProject(session.projectId, title);
   }
 
-  await runTurn(sessionId);
+  await runTurn(sessionId, { team: true });
 }
 
 /** Run one agent turn (no new user message). */
-export async function runTurn(sessionId: string): Promise<void> {
+/**
+ * Multi-model team rounds: every roster member works the task in parallel,
+ * then everyone reviews everyone else's contribution. Results land as `team`
+ * items (visible in the chat + the transcript) so the lead model's normal
+ * tool-loop turn afterwards sees the whole discussion and synthesizes it.
+ */
+export async function runTeamRounds(sessionId: string): Promise<void> {
+  const start = useSessions.getState().sessions[sessionId];
+  if (!start?.team?.length) return;
+  const settings = useSettings.getState();
+  if (!settings.apiKey.trim()) return;
+
+  const roster = teamRoster(start.model, start.team);
+  const lastUser = [...start.items].reverse().find((i) => i.kind === 'user');
+  const task = lastUser && lastUser.kind === 'user' ? lastUser.text : '';
+
+  const memberCall = async (model: string, phase: 'work' | 'review', idx: number): Promise<void> => {
+    if (runState.abortFlag) return;
+    setRun({ teamStatus: teamStatusLabel(phase, model, idx, roster.length) });
+    const sys =
+      phase === 'work'
+        ? memberWorkPrompt({ role: roleForIndex(idx), model, roster, task })
+        : memberReviewPrompt({ role: roleForIndex(idx), model, roster, task });
+    const cur = useSessions.getState().sessions[sessionId];
+    if (!cur) return;
+    const transcript = buildTranscript(cur.items);
+    try {
+      const result = await runLoop({
+        apiKey: settings.apiKey,
+        baseUrl: settings.baseUrl,
+        model,
+        messages: [{ role: 'system', content: sys }, ...transcript],
+        tools: [],
+        maxSteps: 1,
+        maxTokens: 1500,
+        hooks: {
+          onTextDelta: () => {},
+          onStepStart: () => {},
+          onStepDone: () => {},
+          requestApproval: async () => 'deny' as const,
+          onToolStart: () => {},
+          onToolEnd: () => {},
+          shouldAbort: () => runState.abortFlag,
+        },
+        decide: async () => 'deny' as const,
+        execute: async () => ({ result: '{}', changed: false }),
+        title: settings.attributionTitle,
+        referer: typeof location !== 'undefined' ? location.origin : undefined,
+      });
+      if (runState.abortFlag || result.stop === 'aborted') return;
+      let text = '';
+      for (let i = result.messages.length - 1; i >= 0; i--) {
+        const m = result.messages[i];
+        if (m.role === 'assistant' && typeof m.content === 'string') {
+          text = m.content;
+          break;
+        }
+      }
+      if (result.stop === 'error' || !text.trim()) {
+        addItem(sessionId, {
+          kind: 'note',
+          id: uid(),
+          text: `Team member ${model} ${result.stop === 'error' ? `failed: ${result.error ?? 'unknown error'}` : 'returned nothing'} — continuing without it.`,
+          at: Date.now(),
+        });
+        return;
+      }
+      const p = result.usage.prompt;
+      const c = result.usage.completion;
+      const cost = costOf(findModel(model), { prompt_tokens: p, completion_tokens: c });
+      addItem(sessionId, {
+        kind: 'team',
+        id: uid('tm'),
+        model,
+        phase,
+        text: text.trim(),
+        at: Date.now(),
+        usage: p || c ? { p, c } : undefined,
+        cost: cost || undefined,
+      });
+      if (p || c) {
+        const sess = useSessions.getState().sessions[sessionId];
+        if (sess) sessionPatch(sessionId, { usageP: sess.usageP + p, usageC: sess.usageC + c, cost: sess.cost + cost });
+      }
+    } catch (e: any) {
+      addItem(sessionId, {
+        kind: 'note',
+        id: uid(),
+        text: `Team member ${model} failed: ${e?.message ?? String(e)} — continuing without it.`,
+        at: Date.now(),
+      });
+    }
+  };
+
+  try {
+    // round 1 — distributed work, everyone in parallel on their own angle
+    await Promise.all(roster.map((m, i) => memberCall(m, 'work', i)));
+    if (runState.abortFlag) {
+      addItem(sessionId, { kind: 'note', id: uid(), text: 'Team discussion stopped.', at: Date.now() });
+      return;
+    }
+    // round 2 — everyone reads everyone and reviews
+    await Promise.all(roster.map((m, i) => memberCall(m, 'review', i)));
+  } finally {
+    setRun({ teamStatus: undefined });
+  }
+}
+
+export async function runTurn(sessionId: string, opts?: { team?: boolean }): Promise<void> {
   const s = useSessions.getState();
   const session = s.sessions[sessionId];
   if (!session || runState.running) return;
@@ -201,6 +312,17 @@ export async function runTurn(sessionId: string): Promise<void> {
   const mcpTools = settings.mcpServers.length ? await collectMcpTools(settings.mcpServers) : [];
   const tools = toolsForMode([...TOOLS, ...mcpTools], session.mode);
   let messages = buildTranscript(session.items);
+
+  // --- multi-model team discussion (new user message only, never on continue) ---
+  if (opts?.team && session.team?.length) {
+    await runTeamRounds(sessionId);
+    const fresh = useSessions.getState().sessions[sessionId];
+    if (!fresh) {
+      setRun({ running: false, sessionId: null });
+      return;
+    }
+    messages = buildTranscript(fresh.items);
+  }
 
   // --- context compaction ---
   if (settings.autoCompact && messages.length > 12) {

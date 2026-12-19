@@ -175,3 +175,69 @@ zero-entry flow.
 Verification: tsc clean, smoke **107/107**, android+web bundles HTTP 200
 with the new markers (`Open sign-in window`, `registration_not_supported`,
 `Share sheet opened`, `application_type`, `expo-sharing`).
+
+---
+
+## v5 — Multi-model team ("grok bot")
+
+Feature requested by the user: several AI models work on one task at the same
+time, the work is distributed by role, the models read and critique each
+other's output, then the result is synthesized into a better final answer —
+"same as you using multiple ai models, each model converses with each other
+and does the work."
+
+### Design
+- **Session-level team config**: `Session.team?: string[]` — up to 2 extra
+  models. The lead is `session.model`. Roster = `[lead, ...team]` (max 3).
+- **Two discussion rounds**, both text-only (members run with `tools: []`,
+  `maxSteps: 1`):
+  1. *Work* — every roster member works the same task in parallel, each from a
+     role prompt (`Architect` / `Builder` / `Reviewer`, assigned by index), so
+     the angles are distributed rather than repeated.
+  2. *Review* — every member reads all round-1 outputs and critiques them.
+- Each contribution lands as a new Item kind `team` (phase `work`/`review`,
+  `model`, `usage`, `cost`) shown in the chat and mapped into the transcript
+  (as an `assistant` message prefixed `[team working|review · model]`) so the
+  lead model's normal tool-loop turn afterwards sees the whole discussion.
+- **Synthesis**: the existing `runTurn` lead loop runs afterwards *with tools*
+  and produces the final answer — it just has more context.
+- **Team rounds fire only on a new user message** (`sendMessage` →
+  `runTurn(id, { team: true })`). The "Continue" button runs `runTurn(id)`
+  with no team flag, so it never re-runs the discussion.
+- **Live status**: `RunState.teamStatus` drives a header pill
+  (`Team · <model> working/reviewing (i/n)`) during the rounds; abort
+  (`abortRun`) is honored between rounds via `runState.abortFlag`.
+- **Per-model usage**: each member's `usage.p/usage.c` (and `costOf`) is
+  credited to the session totals, and shown on that member's card.
+
+### UI
+- Header **Team** pill (next to the model pill) opens a modal: lists your
+  models from `listModels`, marks the lead, lets you pick up to 2 extras
+  (enforced), and "Turn off" clears the team. Selection persists on the
+  session via `useSessions.getState().patch`.
+- Team contributions render as glass cards (phase dot + model + per-model
+  usage/cost) using the existing `Markdown` component.
+
+### Files touched
+- `src/store/sessions.ts` — `team` Item kind, `Session.team` field,
+  `buildTranscript` mapping for `team` items.
+- `src/engine/team.ts` (new) — pure prompts (work/review), `teamRoster`,
+  `roleForIndex`, `teamStatusLabel`.
+- `src/store/runner.ts` — `runTeamRounds` (parallel rounds + usage accounting
+  + abort), `RunState.teamStatus`, `runTurn` integration + `sendMessage`
+  team flag.
+- `src/ui/screens/Chat.tsx` — Team pill, picker modal, `team` render case,
+  live team-status pill.
+- `scripts/smoke.ts` — test [14] Multi-model team (8 assertions, incl. that
+  Continue does not re-run the rounds).
+
+### Acceptance
+Several models run in parallel on one task; work distributed by role; models
+see and critique each other; lead synthesizes with tools; discussion + per-model
+usage visible in the UI.
+
+Verification: tsc clean, smoke **116/116**, android dev bundle HTTP 200 with
+markers (`Open sign-in window`, `registration_not_supported`, `Share sheet
+opened`, `refused automatic registration`, `altercodex://oauth/callback`,
+`model team`, `working`, `LEAD`, `Turn off`, `Start team`, `teamStatus`,
+`runTeamRounds`).
