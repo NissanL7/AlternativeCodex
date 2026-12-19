@@ -45,7 +45,7 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
   const [keyDraft, setKeyDraft] = useState('');
   const [keyMsg, setKeyMsg] = useState<string | null>(null);
   const [keyState, setKeyState] = useState<'idle' | 'checking' | 'ok' | 'bad'>('idle');
-  const [mcpForm, setMcpForm] = useState({ name: '', url: '', auth: '' });
+  const [mcpForm, setMcpForm] = useState({ name: '', url: '', auth: '', description: '', kind: '' });
   const [mcpStatus, setMcpStatus] = useState<Record<string, { busy?: boolean; msg?: string; ok?: boolean }>>({});
   const [auth, setAuth] = useState<{
     serverId: string;
@@ -71,7 +71,7 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
 
   // ---- MCP preset (one-tap) ----
   const addMcpPreset = async (kind: 'context7') => {
-    const def = { name: 'Context7', url: 'https://mcp.context7.com/mcp' };
+    const def = { name: 'Context7', url: 'https://mcp.context7.com/mcp', description: 'Up-to-date code docs & libraries for any prompt', kind: 'mcp' };
     const existing = s.mcpServers.find((x) => x.url === def.url);
     if (existing) {
       await testMcp(existing);
@@ -406,9 +406,11 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
       url,
       auth: mcpForm.auth.trim() || undefined,
       enabled: true,
+      description: mcpForm.description.trim() || undefined,
+      kind: mcpForm.kind.trim().toLowerCase() || undefined,
     };
     s.set({ mcpServers: [...s.mcpServers, srv] });
-    setMcpForm({ name: '', url: '', auth: '' });
+    setMcpForm({ name: '', url: '', auth: '', description: '', kind: '' });
     await testMcp(srv);
   };
 
@@ -420,6 +422,12 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
   const toggleMcp = (id: string, enabled: boolean) => {
     mcpInvalidate(id);
     s.set({ mcpServers: s.mcpServers.map((x) => (x.id === id ? { ...x, enabled } : x)) });
+  };
+
+  // Hermes-style per-category `provider` selection: mark one connector as the default
+  // (exclusive). Mirrors setDefaultConnector in engine/connectors.
+  const setDefaultMcp = (id: string) => {
+    s.set({ mcpServers: s.mcpServers.map((x) => ({ ...x, default: x.id === id })) });
   };
 
   return (
@@ -657,10 +665,29 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
                     <Icon name="extension-puzzle" size={15} color={srv.enabled ? p.accent : p.faint} />
                   </View>
                   <View style={{ flex: 1 }}>
-                    <Text style={{ color: p.text, fontWeight: '700', fontSize: 14 }}>{srv.name}</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <Text style={{ color: p.text, fontWeight: '700', fontSize: 14 }}>{srv.name}</Text>
+                      {srv.kind ? (
+                        <View style={[styles.kindPill, { borderColor: p.glassBorder, backgroundColor: p.code }]}>
+                          <Text style={{ color: p.sub, fontSize: 9.5, fontWeight: '800', letterSpacing: 0.6 }}>
+                            {srv.kind.toUpperCase()}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {srv.default ? (
+                        <View style={[styles.kindPill, { borderColor: p.accent, backgroundColor: p.accentSoft }]}>
+                          <Text style={{ color: p.accent, fontSize: 9.5, fontWeight: '800', letterSpacing: 0.6 }}>DEFAULT</Text>
+                        </View>
+                      ) : null}
+                    </View>
                     <Text style={{ color: p.faint, fontSize: 11, fontFamily: mono }} numberOfLines={1}>
                       {srv.url}
                     </Text>
+                    {srv.description ? (
+                      <Text style={{ color: p.sub, fontSize: 11.5, marginTop: 2 }} numberOfLines={2}>
+                        {srv.description}
+                      </Text>
+                    ) : null}
                   </View>
                   <Switch
                     value={srv.enabled}
@@ -680,6 +707,13 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
                     <Text style={{ color: p.accent, fontSize: 12, fontWeight: '700' }}>
                       {st?.busy ? 'Testing' : 'Test'}
                     </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => setDefaultMcp(srv.id)}
+                    style={[styles.smallBtn, { borderColor: srv.default ? p.accent : p.glassBorder, opacity: srv.default ? 1 : 0.85 }]}
+                  >
+                    <Icon name={srv.default ? 'star' : 'star-outline'} size={12} color={srv.default ? p.accent : p.faint} />
+                    <Text style={{ color: srv.default ? p.accent : p.faint, fontSize: 12, fontWeight: '700' }}>Default</Text>
                   </Pressable>
                   {st?.msg && (
                     <Text style={{ color: st.ok ? p.green : p.red, fontSize: 11.5, flex: 1 }} numberOfLines={2}>
@@ -716,6 +750,24 @@ export default function SettingsScreen({ onOpenModels }: { onOpenModels(): void 
             value={mcpForm.auth}
             onChangeText={(v) => setMcpForm({ ...mcpForm, auth: v })}
             placeholder="Authorization header (optional) — Bearer …"
+            placeholderTextColor={p.faint}
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={[styles.input, { color: p.text, backgroundColor: p.code, borderColor: p.glassBorder }]}
+          />
+          <TextInput
+            value={mcpForm.description}
+            onChangeText={(v) => setMcpForm({ ...mcpForm, description: v })}
+            placeholder="description (optional) — what this connector provides"
+            placeholderTextColor={p.faint}
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={[styles.input, { color: p.text, backgroundColor: p.code, borderColor: p.glassBorder }]}
+          />
+          <TextInput
+            value={mcpForm.kind}
+            onChangeText={(v) => setMcpForm({ ...mcpForm, kind: v })}
+            placeholder="kind (optional) — e.g. mcp, platform, memory"
             placeholderTextColor={p.faint}
             autoCapitalize="none"
             autoCorrect={false}
@@ -885,6 +937,12 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     paddingHorizontal: 11,
     paddingVertical: 6,
+  },
+  kindPill: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
   },
   presetBtn: {
     flexDirection: 'row',
