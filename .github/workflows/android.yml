@@ -62,20 +62,42 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -u
+          cd "$GITHUB_WORKSPACE"
           RELEASE=android-v2.0.0
-          APK="alter Codex.apk"
-          # Best-effort: drop any prior release + tag so we can recreate cleanly.
-          gh release delete "$RELEASE" --cleanup-tag --yes >/dev/null 2>&1 || true
-          git tag -d "$RELEASE" >/dev/null 2>&1 || true
-          gh release create "$RELEASE" "$APK" \
+          SRC="pocketagent/alter Codex.apk"
+          APK="alter Codex.apk"   # placed at repo root for a clean apk-latest branch
+          REPO="${GITHUB_REPOSITORY}"
+
+          # 1) Aggressively remove any prior release + tag so we can recreate cleanly.
+          for i in 1 2 3; do
+            if gh release view "$RELEASE" >/dev/null 2>&1; then
+              RID=$(gh api "repos/$REPO/releases/tags/$RELEASE" --jq '.id' 2>/dev/null || true)
+              gh release delete "$RELEASE" --cleanup-tag --yes >/dev/null 2>&1 || true
+              [ -n "$RID" ] && gh api -X DELETE "repos/$REPO/releases/$RID" >/dev/null 2>&1 || true
+              gh api -X DELETE "repos/$REPO/git/refs/tags/$RELEASE" >/dev/null 2>&1 || true
+            fi
+            sleep 3
+            gh release view "$RELEASE" >/dev/null 2>&1 || break
+          done
+
+          # 2) Create the release with the new APK (runner can reach the upload host).
+          gh release create "$RELEASE" "$SRC" \
             --title "alter Codex v2.0.0 (Android)" \
             --notes "Standalone OpenRouter agent with liquid-glass UI and MCP support. Sideload install: download on your phone and open the APK." \
-            >/dev/null 2>&1 || echo "release publish skipped"
-          # Always refresh the apk-latest branch (raw file, fetchable via github.com).
+            || echo "release publish skipped (asset may need manual upload)"
+
+          # 3) Refresh the apk-latest branch with ONLY the APK, via git plumbing
+          #    (no 'checkout --orphan', which would otherwise commit the whole tree).
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout --orphan apk-latest
-          git reset
-          git add "$APK"
-          git commit -m "alter Codex v2.0.0 APK" || true
-          git push --force origin HEAD:apk-latest || echo "apk-latest push skipped"
+          cp -f "$SRC" "$APK"
+          export GIT_INDEX_FILE="$(pwd)/.apk-index"
+          rm -f "$GIT_INDEX_FILE"
+          git read-tree --empty
+          git add -f "$APK"
+          TREE=$(git write-tree)
+          COMMIT=$(git commit-tree "$TREE" -m "alter Codex v2.0.0 APK")
+          git update-ref refs/heads/apk-latest "$COMMIT"
+          unset GIT_INDEX_FILE
+          git push --force origin apk-latest
