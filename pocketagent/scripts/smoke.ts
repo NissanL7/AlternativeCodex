@@ -12,7 +12,8 @@ import { buildSystemPrompt } from '../src/engine/prompt';
 import { allSkills } from '../src/engine/skills';
 import { buildTranscript, useSessions } from '../src/store/sessions';
 import { useWorkspace } from '../src/store/workspaceStore';
-import { createSession, runTurn, sendMessage } from '../src/store/runner';
+import { createSession, runTurn, sendMessage, loadModels, getRun } from '../src/store/runner';
+import { teamRoster, roleForIndex, classifyMemberError, DEFAULT_MEMBER_BUDGET } from '../src/engine/team';
 import { useSettings } from '../src/store/settings';
 import { streamChat } from '../src/engine/orouter';
 import {
@@ -68,9 +69,11 @@ class FakeXHR {
   private url = '';
   private sent: any = null;
   static sentBodies: any[] = [];
+  static sentUrls: string[] = [];
 
   open(_m: string, url: string) {
     this.url = url;
+    FakeXHR.sentUrls.push(url);
   }
   setRequestHeader() {}
   abort() {
@@ -822,6 +825,208 @@ console.log('\n[14] Multi-model team');
   const after = useSessions.getState().sessions[id].items.filter((i: any) => i.kind === 'team').length;
   assert(after === before, 'continue does not add new team rounds');
 
+  useSessions.getState().remove(id);
+}
+
+
+// ---------- 15. team hardening (v6 Stage 1): roster/role logic, error class, pre-flight probe ----------
+console.log('\n[15] Team hardening (v6 Stage 1)');
+{
+  // (a) pure roster + role + budget logic
+  const r1 = teamRoster('a', ['b', 'c', 'd', 'e']);
+  assert(r1.length === 3 && r1[0] === 'a' && r1[1] === 'b' && r1[2] === 'c', 'teamRoster caps at 3, lead first');
+  const r2 = teamRoster('a', ['a', 'b', 'b']);
+  assert(r2.length === 2 && r2[0] === 'a' && !r2.includes('a', 1), 'teamRoster dedups lead from members');
+  assert(
+    roleForIndex(0) === 'Architect' && roleForIndex(1) === 'Builder' && roleForIndex(2) === 'Reviewer' && roleForIndex(3) === 'Architect',
+    'roleForIndex cycles Architect/Builder/Reviewer',
+  );
+  assert(classifyMemberError({ message: '401 Unauthorized' }) === 'auth', '401 → auth (non-retryable)');
+  assert(classifyMemberError({ message: 'Incorrect API key provided' }) === 'auth', 'bad key → auth');
+  assert(classifyMemberError({ message: 'network timeout' }) === 'error', 'generic error stays error (retryable)');
+  assert(DEFAULT_MEMBER_BUDGET.maxSteps === 1 && DEFAULT_MEMBER_BUDGET.timeoutMs === 60_000, 'default member budget sane');
+
+  // (b) runtime: a member absent from the loaded model catalog is skipped, the turn still completes
+  const origFetch = (globalThis as any).fetch;
+  (globalThis as any).fetch = async (url: string) => {
+    if (String(url).endsWith('/models')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          data: [
+            { id: 'openai/gpt-4o-mini', name: 'GPT-4o mini' },
+            { id: 'anthropic/claude-3.5-sonnet', name: 'Claude 3.5 Sonnet' },
+          ],
+        }),
+      };
+    }
+    return { ok: false, status: 404, headers: { get: () => null }, json: async () => ({}) };
+  };
+  await loadModels(true);
+  const catalog = getRun().models;
+  assert(!!catalog && catalog.length === 2, 'model catalog loaded for pre-flight probe');
+
+  const id = createSession();
+  const m2 = 'anthropic/claude-3.5-sonnet'; // in catalog
+  const m3 = 'google/gemini-flash-1.5'; // NOT in catalog → must be skipped
+  useSessions.getState().patch(id, { team: [m2, m3] });
+
+  const tag = (t: string) => [
+    sse({ choices: [{ delta: { content: t, role: 'assistant' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10 } }),
+  ];
+  // surviving members in Promise.all order: lead work, m2 work, lead review, m2 review, then lead synthesis
+  scripts = [tag('LW'), tag('M2W'), tag('LR'), tag('M2R'), tag('FINAL')];
+
+  FakeXHR.sentBodies = [];
+  await sendMessage(id, 'Write a haiku');
+
+  const sess = useSessions.getState().sessions[id];
+  const team = sess.items.filter((i: any) => i.kind === 'team');
+  const notes = sess.items.filter((i: any) => i.kind === 'note');
+  assert(team.length === 4, `only in-catalog members run: 4 contributions (got ${team.length})`);
+  assert(team.filter((i: any) => i.model === m2).length === 2, 'in-catalog member m2 contributed (work + review)');
+  assert(!team.some((i: any) => i.model === m3), 'absent member m3 did not contribute');
+  assert(
+    notes.some((i: any) => String(i.text).includes('not in your model list') && String(i.text).includes(m3)),
+    'a note explains the skip',
+  );
+  const assistant = sess.items.filter((i: any) => i.kind === 'assistant');
+  assert(assistant.length > 0 && String((assistant[assistant.length - 1] as any).text).includes('FINAL'), 'lead synthesized despite the skip');
+
+  (globalThis as any).fetch = origFetch;
+  useSessions.getState().remove(id);
+}
+
+
+// ---------- 16. team hardening (v6 Stages 4–9): broken member, condensed brief, team_hint ----------
+console.log('\n[16] Team hardening (v6 Stages 4–9)');
+{
+  useSettings.getState().set({ apiKey: 'test-key', baseUrl: 'https://openrouter.ai/api/v1', mcpServers: [], autoCompact: false });
+  const id = createSession();
+  const lead = useSessions.getState().sessions[id].model; // openai/gpt-4o-mini (in catalog loaded by [15])
+  const m2 = 'anthropic/claude-3.5-sonnet'; // in catalog
+  useSessions.getState().patch(id, { team: [m2] });
+
+  const work = (tag: string) => [sse({ choices: [{ delta: { content: tag, role: 'assistant' }, finish_reason: 'stop' }], usage: { prompt_tokens: 30, completion_tokens: 20 } })];
+  const err400 = [{ status: 400, message: 'Bad request from provider' }];
+  // lead succeeds both rounds; m2 400s every attempt. The supervisor retries once then
+  // skips (the same retry-once-then-skip path a 429 member takes — runLoop's internal
+  // 429 backoff is covered by [11]). 400 is used here to keep the test fast.
+  scripts = [
+    work('LEAD_WORK'), // 0 lead work
+    err400, // 1 m2 work attempt 1
+    err400, // 2 m2 work attempt 2 (supervisor retry)
+    work('LEAD_REVIEW'), // 3 lead review
+    err400, // 4 m2 review attempt 1
+    err400, // 5 m2 review attempt 2
+    work('FINAL'), // 6 lead synthesis
+  ];
+
+  FakeXHR.sentBodies = [];
+  await sendMessage(id, 'Build a tiny CLI todo app');
+
+  const sess = useSessions.getState().sessions[id];
+  const team = sess.items.filter((i: any) => i.kind === 'team');
+  const notes = sess.items.filter((i: any) => i.kind === 'note');
+  // (a) a broken member must not stall the turn
+  assert(team.length === 2, `only the healthy lead contributed (got ${team.length})`);
+  assert(team.every((i: any) => i.model === lead), 'the failing member produced no team items');
+  assert(
+    notes.some((i: any) => String(i.text).includes(m2) && /failed|timed out/.test(i.text)),
+    'the failing member is noted and skipped',
+  );
+  const assistant = sess.items.filter((i: any) => i.kind === 'assistant');
+  assert(assistant.length > 0 && String((assistant[assistant.length - 1] as any).text).includes('FINAL'), 'lead still synthesized despite the failure');
+  // (c) lead transcript is condensed (brief only) and carries the team_hint (Stage 9)
+  const lastBody: any = FakeXHR.sentBodies[FakeXHR.sentBodies.length - 1];
+  const messages: any[] = lastBody?.messages ?? [];
+  const asst = messages.filter((m) => m.role === 'assistant');
+  assert(asst.length === 1, `lead request carries only the condensed brief, not the full fold (got ${asst.length} assistant msgs)`);
+  const transcript = JSON.stringify(messages);
+  assert(transcript.includes('### Team discussion (condensed)'), 'lead transcript carries the condensed brief');
+  assert(transcript.includes('Team synthesis'), 'lead system prompt carries the team_hint');
+  useSessions.getState().remove(id);
+}
+
+// ---------- 17. read_team lead tool (Stage 6) ----------
+console.log('\n[17] read_team tool');
+{
+  const id = createSession();
+  useSessions.getState().addItem(id, {
+    kind: 'team',
+    id: 'tm-x',
+    model: 'anthropic/claude-3.5-sonnet',
+    role: 'Builder',
+    phase: 'work',
+    text: 'FULL MEMBER TEXT',
+    at: Date.now(),
+  } as any);
+  const ctx: ToolCtx = {
+    getWS: () => ({ files: {}, history: [], future: [] }),
+    setWS: () => {},
+    runSubagent: async () => 'x',
+    webSearchEnabled: () => false,
+    teamItem: (tid) => {
+      const it: any = useSessions.getState().sessions[id]?.items.find((i: any) => i.kind === 'team' && i.id === tid);
+      return it && it.kind === 'team' ? { model: it.model, phase: it.phase, role: it.role, text: it.text } : null;
+    },
+  };
+  const ok = await executeTool('read_team', { id: 'tm-x' }, ctx);
+  assert(ok.result.includes('FULL MEMBER TEXT') && ok.result.includes('Builder'), 'read_team returns full text + role');
+  const miss = await executeTool('read_team', { id: 'ghost' }, ctx);
+  assert(miss.result.includes('No team contribution'), 'read_team errors on unknown id');
+  useSessions.getState().remove(id);
+}
+
+// ---------- 18. per-member provider override (Stage 10 UI→engine) ----------
+console.log('\n[18] Per-member provider override');
+{
+  useSettings.getState().set({ apiKey: 'test-key', baseUrl: 'https://openrouter.ai/api/v1', mcpServers: [], autoCompact: false });
+  const id = createSession();
+  const m2 = 'anthropic/claude-3.5-sonnet'; // in catalog loaded by [15]
+  // m2 uses a local provider instead of the session's cloud settings
+  useSessions.getState().patch(id, { team: [{ model: m2, baseUrl: 'http://localhost:1234/v1', apiKey: 'local-key' }] });
+
+  const work = (tag: string) => [sse({ choices: [{ delta: { content: tag, role: 'assistant' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10 } })];
+  scripts = [work('LW'), work('M2W'), work('LR'), work('M2R'), work('FINAL')];
+
+  FakeXHR.sentBodies = [];
+  FakeXHR.sentUrls = [];
+  await sendMessage(id, 'Summarize this repo');
+
+  const sess = useSessions.getState().sessions[id];
+  const team = sess.items.filter((i: any) => i.kind === 'team');
+  assert(team.length === 4, `member with custom provider still ran both rounds (got ${team.length})`);
+  assert(team.filter((i: any) => i.model === m2).length === 2, 'custom-provider member contributed work + review');
+  // the custom baseUrl must have actually been used for that member's requests
+  assert(FakeXHR.sentUrls.some((u) => u.includes('localhost:1234')), 'member request routed to its custom baseUrl');
+  assert(FakeXHR.sentUrls.some((u) => u.includes('openrouter.ai')), 'lead request still uses session settings');
+  useSessions.getState().remove(id);
+}
+
+// ---------- 19. custom-provider member not in cloud catalog must NOT be skipped ----------
+console.log('\n[19] Custom-provider member outside cloud catalog');
+{
+  useSettings.getState().set({ apiKey: 'test-key', baseUrl: 'https://openrouter.ai/api/v1', mcpServers: [], autoCompact: false });
+  const id = createSession();
+  // 'local/llama-3' is NOT in the loaded OpenRouter catalog, but it has its own
+  // baseUrl, so the pre-flight probe must not skip it (the catalog can't know
+  // about a local server's models).
+  useSessions.getState().patch(id, { team: [{ model: 'local/llama-3', baseUrl: 'http://localhost:1234/v1', apiKey: 'x' }] });
+
+  const work = (tag: string) => [sse({ choices: [{ delta: { content: tag, role: 'assistant' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10 } })];
+  scripts = [work('LW'), work('M2W'), work('LR'), work('M2R'), work('FINAL')];
+
+  FakeXHR.sentBodies = [];
+  FakeXHR.sentUrls = [];
+  await sendMessage(id, 'Local model test');
+
+  const team = useSessions.getState().sessions[id].items.filter((i: any) => i.kind === 'team');
+  assert(team.length === 4, `local-provider member ran despite absent from cloud catalog (got ${team.length})`);
+  assert(team.some((i: any) => i.model === 'local/llama-3'), 'local model contributed (not skipped)');
+  assert(FakeXHR.sentUrls.some((u) => u.includes('localhost:1234')), 'local member routed to its own baseUrl');
   useSessions.getState().remove(id);
 }
 

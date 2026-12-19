@@ -11,6 +11,8 @@ export interface ToolCtx {
   runSubagent(prompt: string, description: string): Promise<string>;
   /** Native OpenRouter web_search availability. */
   webSearchEnabled(): boolean;
+  /** Resolve a team contribution by id (full text) — wired by the runner for the lead's read_team tool. */
+  teamItem?(id: string): { model: string; phase: string; role?: string; text: string } | null;
 }
 
 export const TOOLS: ToolDef[] = [
@@ -140,6 +142,16 @@ export const TOOLS: ToolDef[] = [
     parameters: {
       type: 'object',
       properties: { id: { type: 'string' } },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'read_team',
+    description:
+      'When a multi-model team discussed the task, fetch one member’s full contribution by its id (the condensed brief references these ids). Returns the model, role, phase and full text.',
+    parameters: {
+      type: 'object',
+      properties: { id: { type: 'string', description: 'Team contribution id from the condensed brief' } },
       required: ['id'],
     },
   },
@@ -351,6 +363,15 @@ export async function executeTool(name: string, rawArgs: any, ctx: ToolCtx): Pro
       case 'task': {
         const answer = await ctx.runSubagent(String(args.prompt ?? ''), String(args.description ?? 'subagent task'));
         return { result: ok({ description: args.description, final_answer: answer }), changed };
+      }
+      case 'read_team': {
+        if (!ctx.teamItem) return { result: fail('read_team is only available when a team discussion is present'), changed };
+        const item = ctx.teamItem(String(args.id ?? ''));
+        if (!item) return { result: fail(`No team contribution with id "${args.id}"`), changed };
+        return {
+          result: ok({ model: item.model, role: item.role ?? 'member', phase: item.phase, text: item.text }),
+          changed,
+        };
       }
       default:
         return { result: fail(`Unknown tool: ${name}`), changed };

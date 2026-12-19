@@ -17,6 +17,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MODE_LABEL, shortModel, type Mode } from '../../engine/types';
+import { type TeamMemberConfig } from '../../engine/team';
 import { listModels } from '../../engine/orouter';
 import { abortRun, cycleMode, redoLastChange, runTurn, sendMessage, setSessionMode, undoLastChange } from '../../store/runner';
 import { useSessions, type Item } from '../../store/sessions';
@@ -67,14 +68,16 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
   const [text, setText] = useState('');
   const listRef = useRef<FlatList<Item>>(null);
   const [teamOpen, setTeamOpen] = useState(false);
-  const [teamSel, setTeamSel] = useState<string[]>([]);
+  const [teamSel, setTeamSel] = useState<TeamMemberConfig[]>([]);
   const [teamOptions, setTeamOptions] = useState<string[]>([]);
   const [teamErr, setTeamErr] = useState<string | null>(null);
   const [teamBusy, setTeamBusy] = useState(false);
+  const [teamToolsSel, setTeamToolsSel] = useState<'none' | 'role'>('none');
 
   const openTeam = async () => {
     if (!session) return;
-    setTeamSel(session.team ?? []);
+    setTeamSel((session.team ?? []).map((m) => (typeof m === 'string' ? { model: m } : m)));
+    setTeamToolsSel(session.teamTools ?? 'none');
     setTeamErr(null);
     setTeamOpen(true);
     if (!teamOptions.length) {
@@ -93,17 +96,27 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
   const toggleTeamModel = (id: string) => {
     setTeamErr(null);
     setTeamSel((cur) => {
-      if (cur.includes(id)) return cur.filter((x) => x !== id);
+      if (cur.some((m) => m.model === id)) return cur.filter((m) => m.model !== id);
       if (cur.length >= 2) {
         setTeamErr('A team has the lead + up to 2 extra models (3 total).');
         return cur;
       }
-      return [...cur, id];
+      return [...cur, { model: id }];
     });
   };
 
+  // Per-member provider override (opt-in): a member may use its own baseUrl/apiKey
+  // instead of the session's — e.g. a local lmstudio/ollama reviewer alongside a
+  // cloud lead. Empty fields fall back to session settings.
+  const setMemberField = (model: string, field: 'baseUrl' | 'apiKey', value: string) => {
+    setTeamSel((cur) => cur.map((m) => (m.model === model ? { ...m, [field]: value || undefined } : m)));
+  };
+
   const saveTeam = () => {
-    useSessions.getState().patch(sessionId, { team: teamSel.length ? teamSel : undefined });
+    useSessions.getState().patch(sessionId, {
+      team: teamSel.length ? teamSel : undefined,
+      teamTools: teamToolsSel,
+    });
     setTeamOpen(false);
   };
 
@@ -245,6 +258,11 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
               <Text style={{ color: p.text, fontSize: 12, fontWeight: '700', flex: 1 }} numberOfLines={1}>
                 {item.phase === 'work' ? 'working' : 'review'} · {shortModel(item.model)}
               </Text>
+              {item.role ? (
+                <View style={[styles.teamTag, { borderColor: p.sub }]}>
+                  <Text style={{ color: p.sub, fontSize: 9.5, fontWeight: '800' }}>{item.role.toUpperCase()}</Text>
+                </View>
+              ) : null}
               {item.usage && (
                 <Text style={{ fontFamily: mono, color: p.faint, fontSize: 10 }}>
                   ↑{item.usage.p} ↓{item.usage.c}
@@ -450,6 +468,40 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
               </View>
             </View>
 
+            {/* member tool grants */}
+            <View style={{ marginTop: 12 }}>
+              <Text style={{ color: p.sub, fontSize: 12.5, fontWeight: '700', marginBottom: 6 }}>
+                Member tools
+              </Text>
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                {(['none', 'role'] as const).map((mode) => {
+                  const on = teamToolsSel === mode;
+                  return (
+                    <Pressable
+                      key={mode}
+                      onPress={() => setTeamToolsSel(mode)}
+                      style={({ pressed }) => [
+                        styles.teamBtn,
+                        {
+                          flex: 1,
+                          borderColor: on ? p.accent : p.glassBorder,
+                          backgroundColor: on ? p.accentSoft : p.glassTint,
+                          opacity: pressed ? 0.8 : 1,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: on ? p.accent : p.sub, fontSize: 12.5, fontWeight: '800' }}>
+                        {mode === 'none' ? 'Off (v5)' : 'Role-based'}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <Text style={{ color: p.faint, fontSize: 11, lineHeight: 15, marginTop: 6 }}>
+                Role-based grants enforce each member's role (Architect = none, Reviewer = read-only, Builder = full). Off keeps members tool-less like v5.
+              </Text>
+            </View>
+
             {teamBusy && (
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 10 }}>
                 <ActivityIndicator size="small" color={p.accent} />
@@ -461,28 +513,54 @@ export default function ChatScreen({ sessionId, onBack, onOpenModels, onOpenSett
               .filter((id) => id !== session.model)
               .slice(0, 60)
               .map((id) => {
-                const on = teamSel.includes(id);
+                const on = teamSel.some((m) => m.model === id);
+                const cfg = teamSel.find((m) => m.model === id);
                 return (
-                  <Pressable
-                    key={id}
-                    onPress={() => toggleTeamModel(id)}
-                    style={({ pressed }) => [
-                      styles.teamRow,
-                      {
-                        borderColor: on ? p.accent : p.glassBorder,
-                        backgroundColor: on ? p.accentSoft : p.glassTint,
-                        opacity: pressed ? 0.8 : 1,
-                      },
-                    ]}
-                  >
-                    <Icon name={on ? 'checkbox' : 'square-outline'} size={15} color={on ? p.accent : p.sub} />
-                    <Text style={{ color: p.text, fontSize: 13.5, flex: 1 }} numberOfLines={1}>
-                      {shortModel(id)}
-                    </Text>
-                    <Text style={{ fontFamily: mono, color: p.faint, fontSize: 10 }} numberOfLines={1}>
-                      {id}
-                    </Text>
-                  </Pressable>
+                  <View key={id}>
+                    <Pressable
+                      onPress={() => toggleTeamModel(id)}
+                      style={({ pressed }) => [
+                        styles.teamRow,
+                        {
+                          borderColor: on ? p.accent : p.glassBorder,
+                          backgroundColor: on ? p.accentSoft : p.glassTint,
+                          opacity: pressed ? 0.8 : 1,
+                        },
+                      ]}
+                    >
+                      <Icon name={on ? 'checkbox' : 'square-outline'} size={15} color={on ? p.accent : p.sub} />
+                      <Text style={{ color: p.text, fontSize: 13.5, flex: 1 }} numberOfLines={1}>
+                        {shortModel(id)}
+                      </Text>
+                      <Text style={{ fontFamily: mono, color: p.faint, fontSize: 10 }} numberOfLines={1}>
+                        {id}
+                      </Text>
+                    </Pressable>
+                    {on && (
+                      <View style={styles.teamProvider}>
+                        <Text style={{ color: p.sub, fontSize: 11, fontWeight: '700' }}>Custom provider (optional)</Text>
+                        <TextInput
+                          value={cfg?.baseUrl ?? ''}
+                          onChangeText={(v) => setMemberField(id, 'baseUrl', v)}
+                          placeholder="Base URL (e.g. http://localhost:1234/v1)"
+                          placeholderTextColor={p.faint}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          style={[styles.teamInput, { color: p.text }]}
+                        />
+                        <TextInput
+                          value={cfg?.apiKey ?? ''}
+                          onChangeText={(v) => setMemberField(id, 'apiKey', v)}
+                          placeholder="API key (optional)"
+                          placeholderTextColor={p.faint}
+                          secureTextEntry
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          style={[styles.teamInput, { color: p.text }]}
+                        />
+                      </View>
+                    )}
+                  </View>
                 );
               })}
 
@@ -561,6 +639,8 @@ const styles = StyleSheet.create({
   teamRow: { flexDirection: 'row', alignItems: 'center', gap: 10, borderWidth: 1, borderRadius: 11, paddingHorizontal: 12, paddingVertical: 11, marginBottom: 7 },
   teamTag: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
   teamBtn: { flex: 1, alignItems: 'center', borderRadius: 12, paddingVertical: 12, borderWidth: 1 },
+  teamProvider: { marginHorizontal: 4, marginTop: -2, marginBottom: 10, padding: 10, gap: 7, borderWidth: 1, borderColor: 'rgba(127,127,127,0.25)', borderRadius: 11, backgroundColor: 'rgba(127,127,127,0.06)' },
+  teamInput: { borderWidth: 1, borderColor: 'rgba(127,127,127,0.3)', borderRadius: 9, paddingHorizontal: 10, paddingVertical: 8, fontSize: 13 },
   noteWrap: { flexDirection: 'row', alignItems: 'center', gap: 7, marginVertical: 7, paddingHorizontal: 18 },
   errContent: { flexDirection: 'row', gap: 9, paddingHorizontal: 12, paddingVertical: 11, alignItems: 'flex-start' },
   emptyIcon: {

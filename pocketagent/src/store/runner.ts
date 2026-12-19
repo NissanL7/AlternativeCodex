@@ -10,7 +10,7 @@ import type { ORModel } from '../engine/types';
 import { effectiveEffect, toolsForMode } from '../engine/permissions';
 import { allSkills } from '../engine/skills';
 import { buildSystemPrompt } from '../engine/prompt';
-import { memberReviewPrompt, memberWorkPrompt, roleForIndex, teamRoster, teamStatusLabel } from '../engine/team';
+import { memberReviewPrompt, memberWorkPrompt, roleForIndex, teamRoster, teamStatusLabel, DEFAULT_MEMBER_BUDGET, classifyMemberError, roleToolGrant, teamHint, type TeamMemberSpec, type MemberOutcomeKind, type TeamMemberConfig, type TeamRosterEntry } from '../engine/team';
 import { TOOLS, executeTool, type ToolCtx } from '../engine/tools';
 import { Workspace, type WSData } from '../engine/workspace';
 import type { ApprovalChoice, Decision, Mode, ToolCall } from '../engine/types';
@@ -120,6 +120,7 @@ export function clearSessionApprovals(): void {
 
 export function abortRun() {
   setRun({ abortFlag: true });
+  cancelActiveTeam();
   abortHandle?.abort();
 }
 
@@ -189,104 +190,231 @@ export async function sendMessage(sessionId: string, text: string): Promise<void
  * items (visible in the chat + the transcript) so the lead model's normal
  * tool-loop turn afterwards sees the whole discussion and synthesizes it.
  */
+// ---------- multi-model team: member runner + supervisor ----------
+
+export type MemberOutcome =
+  | { ok: true; text: string; p: number; c: number; cost: number }
+  | { ok: false; kind: MemberOutcomeKind; error: string };
+
+interface MemberRunCtx {
+  sessionId: string;
+  task: string;
+  roster: string[];
+  aborted: boolean[];
+  timers: ReturnType<typeof setTimeout>[];
+}
+
+// Build the lead-facing roster (model + role per member) for the team hint.
+function teamRosterInfo(session: Session): TeamRosterEntry[] {
+  return teamRoster(session.model, session.team).map((model, i) => ({ model, role: roleForIndex(i) }));
+}
+
+// One member's generation. Pure: returns a structured outcome; the supervisor
+// owns all store writes so a timed-out background run can't double-write.
+async function runMember(spec: TeamMemberSpec, idx: number, phase: 'work' | 'review', ctx: MemberRunCtx): Promise<MemberOutcome> {
+  const settings = useSettings.getState();
+  const apiKey = spec.apiKey ?? settings.apiKey;
+  const baseUrl = spec.baseUrl ?? settings.baseUrl;
+  const sys =
+    phase === 'work'
+      ? memberWorkPrompt({ role: spec.role, model: spec.model, roster: ctx.roster, task: ctx.task })
+      : memberReviewPrompt({ role: spec.role, model: spec.model, roster: ctx.roster, task: ctx.task });
+  const cur = useSessions.getState().sessions[ctx.sessionId];
+  if (!cur) return { ok: false, kind: 'error', error: 'session gone' };
+  const transcript = buildTranscript(cur.items);
+  // Stage 4: role-based tool grants are enforced only when the session opts in
+  // (teamTools:'role'); otherwise members stay tool-less like v5.
+  const memberTools = cur.teamTools === 'role' ? roleToolGrant(spec.role, TOOLS) : [];
+  try {
+    const result = await runLoop({
+      apiKey,
+      baseUrl,
+      model: spec.model,
+      messages: [{ role: 'system', content: sys }, ...transcript],
+      tools: memberTools,
+      maxSteps: spec.budget?.maxSteps ?? 1,
+      maxTokens: spec.budget?.maxTokens ?? 1500,
+      hooks: {
+        onTextDelta: () => {},
+        onStepStart: () => {},
+        onStepDone: () => {},
+        requestApproval: async () => 'deny' as const,
+        onToolStart: () => {},
+        onToolEnd: () => {},
+        shouldAbort: () => ctx.aborted[idx] || runState.abortFlag,
+      },
+      decide: async () => 'deny' as const,
+      execute: async () => ({ result: '{}', changed: false }),
+      title: settings.attributionTitle,
+      referer: typeof location !== 'undefined' ? location.origin : undefined,
+    });
+    if (ctx.aborted[idx] && !runState.abortFlag) return { ok: false, kind: 'timeout', error: 'timed out' };
+    if (runState.abortFlag || result.stop === 'aborted') return { ok: false, kind: 'error', error: 'aborted' };
+    let text = '';
+    for (let i = result.messages.length - 1; i >= 0; i--) {
+      const m = result.messages[i];
+      if (m.role === 'assistant' && typeof m.content === 'string') {
+        text = m.content;
+        break;
+      }
+    }
+    if (result.stop === 'error' || !text.trim()) {
+      return { ok: false, kind: result.stop === 'error' ? 'error' : 'empty', error: result.stop === 'error' ? result.error ?? 'error' : 'empty' };
+    }
+    const p = result.usage.prompt;
+    const c = result.usage.completion;
+    const cost = costOf(findModel(spec.model), { prompt_tokens: p, completion_tokens: c });
+    return { ok: true, text: text.trim(), p, c, cost };
+  } catch (e: any) {
+    return { ok: false, kind: classifyMemberError(e), error: e?.message ?? String(e) };
+  }
+}
+
+// Supervisor: per-member watchdog + one-step reconnect ladder. A member that
+// overruns its budget (or wedges) is force-skipped instead of hanging the turn
+// (ports Hermes's wedged-recovery / polling-stall watchdogs).
+async function runMemberSupervised(spec: TeamMemberSpec, idx: number, phase: 'work' | 'review', ctx: MemberRunCtx): Promise<MemberOutcome> {
+  const budget = spec.budget ?? DEFAULT_MEMBER_BUDGET;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    ctx.aborted[idx] = false;
+    const timer = setTimeout(() => {
+      ctx.aborted[idx] = true;
+    }, budget.timeoutMs);
+    ctx.timers.push(timer);
+    const timeout = new Promise<MemberOutcome>((resolve) =>
+      setTimeout(() => resolve({ ok: false, kind: 'timeout', error: 'timeout' }), budget.timeoutMs + 1000),
+    );
+    const res = await Promise.race([runMember(spec, idx, phase, ctx), timeout]);
+    clearTimeout(timer);
+    if (res.ok) return res;
+    // auth/empty are non-retryable; timeout/error get one backoff retry.
+    const retryable = res.kind === 'timeout' || res.kind === 'error';
+    if (retryable && attempt < 2) {
+      await new Promise((r) => setTimeout(r, 500 * attempt));
+      continue;
+    }
+    return res;
+  }
+  return { ok: false, kind: 'error', error: 'exhausted' };
+}
+
+function commitMemberOutcome(sessionId: string, spec: TeamMemberSpec, phase: 'work' | 'review', outcome: MemberOutcome): void {
+  if (runState.abortFlag) return;
+  if (outcome.ok) {
+    const { text, p, c, cost } = outcome;
+    addItem(sessionId, {
+      kind: 'team',
+      id: uid('tm'),
+      model: spec.model,
+      role: spec.role,
+      phase,
+      text,
+      at: Date.now(),
+      usage: p || c ? { p, c } : undefined,
+      cost: cost || undefined,
+    });
+    if (p || c) {
+      const sess = useSessions.getState().sessions[sessionId];
+      if (sess) sessionPatch(sessionId, { usageP: sess.usageP + p, usageC: sess.usageC + c, cost: sess.cost + cost });
+    }
+    return;
+  }
+  const why =
+    outcome.kind === 'auth'
+      ? `has an auth/key problem (${outcome.error})`
+      : outcome.kind === 'empty'
+      ? 'returned nothing'
+      : outcome.kind === 'timeout'
+      ? 'timed out'
+      : `failed: ${outcome.error}`;
+  addItem(sessionId, { kind: 'note', id: uid(), text: `Team member ${spec.model} ${why} — continuing without it.`, at: Date.now() });
+}
+
+/**
+ * Multi-model team rounds: every roster member works the task in parallel,
+ * then everyone reviews everyone else's contribution. Results land as `team`
+ * items (visible in the chat + the transcript) so the lead model's normal
+ * tool-loop turn afterwards sees the whole discussion and synthesizes it.
+ */
+// Stage 11: per-member task handles. Held for the duration of a team run so the
+// whole team can be force-cancelled (Stop button / global abort) deterministically,
+// without blocking usage crediting of members that already committed their outcome.
+let activeTeam: { aborted: boolean[]; timers: ReturnType<typeof setTimeout>[] } | null = null;
+export function cancelActiveTeam(): void {
+  if (!activeTeam) return;
+  // mutate in place — runOnes hold this same array reference, so reassigning it
+  // would not actually flip their per-member abort flags.
+  activeTeam.aborted.fill(true);
+  activeTeam.timers.forEach(clearTimeout);
+}
+
 export async function runTeamRounds(sessionId: string): Promise<void> {
   const start = useSessions.getState().sessions[sessionId];
   if (!start?.team?.length) return;
   const settings = useSettings.getState();
   if (!settings.apiKey.trim()) return;
 
-  const roster = teamRoster(start.model, start.team);
+  // Stage 10: build the full roster as configs — lead first (uses session
+  // settings), then extras which may each carry their own baseUrl/apiKey. Dedupe
+  // + cap at 3, mirroring teamRoster's contract.
+  const raw = start.team ?? [];
+  const configs: TeamMemberConfig[] = [{ model: start.model }];
+  for (const m of raw) {
+    const cfg: TeamMemberConfig = typeof m === 'string' ? { model: m } : { model: m.model, baseUrl: m.baseUrl, apiKey: m.apiKey };
+    if (!cfg.model) continue;
+    if (cfg.model !== start.model && !configs.some((c) => c.model === cfg.model)) configs.push(cfg);
+    if (configs.length >= 3) break;
+  }
   const lastUser = [...start.items].reverse().find((i) => i.kind === 'user');
   const task = lastUser && lastUser.kind === 'user' ? lastUser.text : '';
 
-  const memberCall = async (model: string, phase: 'work' | 'review', idx: number): Promise<void> => {
-    if (runState.abortFlag) return;
-    setRun({ teamStatus: teamStatusLabel(phase, model, idx, roster.length) });
-    const sys =
-      phase === 'work'
-        ? memberWorkPrompt({ role: roleForIndex(idx), model, roster, task })
-        : memberReviewPrompt({ role: roleForIndex(idx), model, roster, task });
-    const cur = useSessions.getState().sessions[sessionId];
-    if (!cur) return;
-    const transcript = buildTranscript(cur.items);
-    try {
-      const result = await runLoop({
-        apiKey: settings.apiKey,
-        baseUrl: settings.baseUrl,
-        model,
-        messages: [{ role: 'system', content: sys }, ...transcript],
-        tools: [],
-        maxSteps: 1,
-        maxTokens: 1500,
-        hooks: {
-          onTextDelta: () => {},
-          onStepStart: () => {},
-          onStepDone: () => {},
-          requestApproval: async () => 'deny' as const,
-          onToolStart: () => {},
-          onToolEnd: () => {},
-          shouldAbort: () => runState.abortFlag,
-        },
-        decide: async () => 'deny' as const,
-        execute: async () => ({ result: '{}', changed: false }),
-        title: settings.attributionTitle,
-        referer: typeof location !== 'undefined' ? location.origin : undefined,
-      });
-      if (runState.abortFlag || result.stop === 'aborted') return;
-      let text = '';
-      for (let i = result.messages.length - 1; i >= 0; i--) {
-        const m = result.messages[i];
-        if (m.role === 'assistant' && typeof m.content === 'string') {
-          text = m.content;
-          break;
-        }
-      }
-      if (result.stop === 'error' || !text.trim()) {
-        addItem(sessionId, {
-          kind: 'note',
-          id: uid(),
-          text: `Team member ${model} ${result.stop === 'error' ? `failed: ${result.error ?? 'unknown error'}` : 'returned nothing'} — continuing without it.`,
-          at: Date.now(),
-        });
-        return;
-      }
-      const p = result.usage.prompt;
-      const c = result.usage.completion;
-      const cost = costOf(findModel(model), { prompt_tokens: p, completion_tokens: c });
-      addItem(sessionId, {
-        kind: 'team',
-        id: uid('tm'),
-        model,
-        phase,
-        text: text.trim(),
-        at: Date.now(),
-        usage: p || c ? { p, c } : undefined,
-        cost: cost || undefined,
-      });
-      if (p || c) {
-        const sess = useSessions.getState().sessions[sessionId];
-        if (sess) sessionPatch(sessionId, { usageP: sess.usageP + p, usageC: sess.usageC + c, cost: sess.cost + cost });
-      }
-    } catch (e: any) {
-      addItem(sessionId, {
-        kind: 'note',
-        id: uid(),
-        text: `Team member ${model} failed: ${e?.message ?? String(e)} — continuing without it.`,
-        at: Date.now(),
-      });
+  // pre-flight capability probe (port Hermes PASSIVE check_fn): skip members
+  // whose model isn't in the catalog before spending any generation.
+  const specs: { spec: TeamMemberSpec; idx: number }[] = [];
+  const catalog = runState.models; // loaded catalog, or null if not yet fetched
+  configs.forEach((cfg, idx) => {
+    const role = roleForIndex(idx);
+    // best-effort: only skip when we actually HAVE a catalog and the model is
+    // absent from it. If the catalog is null (not loaded yet) we can't verify,
+    // so let the active run attempt it and handle any error downstream. A member
+    // with its own baseUrl points at a different server, so its model id won't be
+    // in the (cloud) catalog — never skip those on a cloud-catalog miss.
+    const usesSessionCatalog = !cfg.baseUrl;
+    if (usesSessionCatalog && catalog && !catalog.some((m) => m.id === cfg.model)) {
+      addItem(sessionId, { kind: 'note', id: uid(), text: `Team member ${cfg.model} is not in your model list — skipped.`, at: Date.now() });
+      return;
     }
+    specs.push({ spec: { model: cfg.model, role, baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, budget: DEFAULT_MEMBER_BUDGET }, idx });
+  });
+  if (!specs.length) return;
+
+  const roster = specs.map((s) => s.spec.model);
+  const n = specs.length;
+  const aborted: boolean[] = new Array(configs.length).fill(false);
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  // Stage 11: publish the per-member handles so a stop/abort can cancel everything.
+  activeTeam = { aborted, timers };
+
+  const runOne = async (entry: { spec: TeamMemberSpec; idx: number }, si: number, phase: 'work' | 'review'): Promise<void> => {
+    if (runState.abortFlag) return;
+    setRun({ teamStatus: teamStatusLabel(phase, entry.spec.model, si, n) });
+    const ctx: MemberRunCtx = { sessionId, task, roster, aborted, timers };
+    const outcome = await runMemberSupervised(entry.spec, entry.idx, phase, ctx);
+    commitMemberOutcome(sessionId, entry.spec, phase, outcome);
   };
 
   try {
     // round 1 — distributed work, everyone in parallel on their own angle
-    await Promise.all(roster.map((m, i) => memberCall(m, 'work', i)));
+    await Promise.all(specs.map((s, si) => runOne(s, si, 'work')));
     if (runState.abortFlag) {
       addItem(sessionId, { kind: 'note', id: uid(), text: 'Team discussion stopped.', at: Date.now() });
       return;
     }
     // round 2 — everyone reads everyone and reviews
-    await Promise.all(roster.map((m, i) => memberCall(m, 'review', i)));
+    await Promise.all(specs.map((s, si) => runOne(s, si, 'review')));
   } finally {
+    timers.forEach(clearTimeout);
+    activeTeam = null;
     setRun({ teamStatus: undefined });
   }
 }
@@ -314,6 +442,8 @@ export async function runTurn(sessionId: string, opts?: { team?: boolean }): Pro
   let messages = buildTranscript(session.items);
 
   // --- multi-model team discussion (new user message only, never on continue) ---
+  let teamRan = false;
+  let freshSession: typeof session | null = null;
   if (opts?.team && session.team?.length) {
     await runTeamRounds(sessionId);
     const fresh = useSessions.getState().sessions[sessionId];
@@ -321,7 +451,11 @@ export async function runTurn(sessionId: string, opts?: { team?: boolean }): Pro
       setRun({ running: false, sessionId: null });
       return;
     }
-    messages = buildTranscript(fresh.items);
+    teamRan = true;
+    freshSession = fresh;
+    // Stage 5/6: the lead sees only a condensed brief; full text stays in the
+    // team Item and is pulled on demand via the read_team tool.
+    messages = buildTranscript(fresh.items, { condensedTeam: true });
   }
 
   // --- context compaction ---
@@ -347,7 +481,7 @@ export async function runTurn(sessionId: string, opts?: { team?: boolean }): Pro
     }
   }
 
-  const systemPrompt = buildSystemPrompt({
+  let systemPrompt = buildSystemPrompt({
     mode: session.mode,
     projectName: project.name,
     agentsMd: project.ws.files['AGENTS.md'],
@@ -355,6 +489,9 @@ export async function runTurn(sessionId: string, opts?: { team?: boolean }): Pro
     modelId: session.model,
     hasShell: false,
   });
+  // Stage 9: tell the lead it is synthesizing a multi-model discussion and that
+  // full member text is available on demand via read_team.
+  if (teamRan && freshSession) systemPrompt += '\n\n' + teamHint(teamRosterInfo(freshSession));
 
   const finalMessages: import('../engine/types').Msg[] = [{ role: 'system', content: systemPrompt }, ...messages];
 
@@ -393,6 +530,13 @@ export async function runTurn(sessionId: string, opts?: { team?: boolean }): Pro
     ...wsCtx,
     webSearchEnabled: () => settings.nativeWebSearch,
     runSubagent: async (prompt, description) => runSubagent(session, prompt, description),
+    // Stage 6: lead can pull a team member's full text by id on demand.
+    teamItem: (id) => {
+      const sess = useSessions.getState().sessions[sessionId];
+      const it = sess?.items.find((i) => i.kind === 'team' && i.id === id);
+      if (!it || it.kind !== 'team') return null;
+      return { model: it.model, phase: it.phase, role: it.role, text: it.text };
+    },
   };
 
   const decide = async (tool: string, args: unknown): Promise<Decision> => {

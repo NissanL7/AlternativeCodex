@@ -5,6 +5,7 @@ import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import type { Effect } from '../engine/permissions';
 import type { Mode, ToolCall } from '../engine/types';
+import { condensedBrief, type TeamMemberBrief } from '../engine/team';
 import { useWorkspace } from './workspaceStore';
 
 export type Item =
@@ -42,6 +43,8 @@ export type Item =
       phase: 'work' | 'review';
       text: string;
       at: number;
+      /** the role this member played (Architect/Builder/Reviewer) */
+      role?: string;
       usage?: { p: number; c: number };
       cost?: number;
     };
@@ -57,8 +60,11 @@ export interface Session {
   usageC: number;
   cost: number;
   compactions: number;
-  /** extra models that join this session as a team (lead = session.model) */
-  team?: string[];
+  /** extra models that join this session as a team (lead = session.model).
+   *  Each entry may be a model id string, or a config with its own provider. */
+  team?: (string | import('../engine/team').TeamMemberConfig)[];
+  /** how much tool access team members get: 'none' (v5 default) or 'role' (enforced grants) */
+  teamTools?: 'none' | 'role';
   overrides: Record<string, Effect>;
   createdAt: number;
   updatedAt: number;
@@ -105,6 +111,7 @@ export const useSessions = create<SessionsState>()(
               cost: 0,
               compactions: 0,
               overrides: {},
+              teamTools: 'none',
               createdAt: now,
               updatedAt: now,
             },
@@ -244,8 +251,30 @@ export const useSessions = create<SessionsState>()(
  * messages with no preceding call are dropped. Providers reject transcripts
  * with unanswered tool_calls with a generic 400 forever.
  */
-export function buildTranscript(items: Item[]): import('../engine/types').Msg[] {
+export function buildTranscript(
+  items: Item[],
+  opts?: { condensedTeam?: boolean },
+): import('../engine/types').Msg[] {
   const raw: import('../engine/types').Msg[] = [];
+
+  // Stage 5/6: when condensing, fold the whole team block into one per-member
+  // brief (role + model + conclusion). Full text stays in the `team` Item and is
+  // reachable via the lead's read_team tool. Members themselves still get the
+  // full text (condensedTeam is only set on the lead's buildTranscript call).
+  let briefMsg: import('../engine/types').Msg | null = null;
+  if (opts?.condensedTeam) {
+    const byModel = new Map<string, TeamMemberBrief>();
+    for (const it of items) {
+      if (it.kind !== 'team' || !it.text) continue;
+      const g = byModel.get(it.model) ?? { model: it.model, role: it.role };
+      if (it.phase === 'work') g.work = it.text;
+      else g.review = it.text;
+      byModel.set(it.model, g);
+    }
+    if (byModel.size) briefMsg = { role: 'assistant', content: condensedBrief([...byModel.values()]) };
+  }
+  let briefEmitted = false;
+
   for (const it of items) {
     if (it.kind === 'user') raw.push({ role: 'user', content: it.text });
     else if (it.kind === 'assistant') {
@@ -268,6 +297,14 @@ export function buildTranscript(items: Item[]): import('../engine/types').Msg[] 
       // multi-model discussion — visible in the transcript so every later
       // step (including the lead's final synthesis) sees the whole team talk
       if (!it.text) continue;
+      if (opts?.condensedTeam) {
+        // emit the single condensed brief once, at the first team item
+        if (!briefEmitted) {
+          if (briefMsg) raw.push(briefMsg);
+          briefEmitted = true;
+        }
+        continue;
+      }
       raw.push({
         role: 'assistant',
         content: `[team ${it.phase === 'work' ? 'working' : 'review'} · ${it.model}]\n${it.text}`,
